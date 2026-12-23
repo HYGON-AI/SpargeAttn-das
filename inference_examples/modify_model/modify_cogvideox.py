@@ -1,3 +1,5 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 import torch
 import torch.nn.functional as F
 from typing import Optional

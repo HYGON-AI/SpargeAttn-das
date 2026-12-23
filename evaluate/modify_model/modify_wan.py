@@ -1,3 +1,5 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 import torch
 import torch.cuda.amp as amp
 from spas_sage_attn.autotune import SparseAttentionMeansim

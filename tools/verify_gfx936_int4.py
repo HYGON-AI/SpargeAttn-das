@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
 """gfx936/gfx938 INT4 QK 和 U8 PV 的 CPU 数值对照。"""
 
 import math

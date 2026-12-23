@@ -1,5 +1,18 @@
 # SpargeAttention
 
+## Upstream Attribution & HCU Adaptation
+
+This repository (`SpargeAttn-das`) is a derivative project adapted for HCU (`gfx936`, `gfx938`, `gfx92a`) platforms.
+
+- **Upstream Project**: SpargeAttn
+- **Upstream Repository**: https://github.com/thu-ml/SpargeAttn
+- **Upstream Branch**: `main`
+- **Upstream Baseline Commit**: `ae5b629ebb41e41f86b3ea2ab5a3283f13ac151a`
+- **Upstream License**: `Apache-2.0`
+- **Modifications**: Modified by Hygon Information Technology Co., Ltd. (2026) to add HCU (`gfx936`/`gfx938`/`gfx92a`) kernel and runtime support.
+
+For license and attribution details, see [LICENSE](./LICENSE), [NOTICE](./NOTICE), and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+
 ## Recommended API
 We highly recommend using the `spas_sage2_attn_meansim_topk_cuda` and `block_sparse_sage2_attn_cuda` APIs. They are plug-and-play and customizable:
 
@@ -203,6 +216,12 @@ Our approach is universal, and we warmly welcome contributions! Feel free to sub
 <!-- <img src="./assets/visible_image.png" width="80%" alt="image generation."> -->
 
 
+
+## License & Third-Party Notices
+
+This project is licensed under the Apache License, Version 2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE) for details.
+
+Upstream and inherited third-party component notices are listed in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
 ## Citation
 

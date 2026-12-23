@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
 #pragma once
 
 #include <c10/util/Exception.h>
@@ -21,7 +24,6 @@ inline void CheckArchitecture(int device_index) {
 
   hipDeviceProp_t properties;
   const hipError_t error = hipGetDeviceProperties(&properties, device_index);
-  // [AI_DECISION][FAIL_FAST]:
   // 属性查询失败或设备不支持时提前退出，避免派发不兼容的内核。
   TORCH_CHECK(error == hipSuccess,
               "Cannot read HIP device properties: ", hipGetErrorString(error));

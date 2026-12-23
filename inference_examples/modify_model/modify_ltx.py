@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 import torch
 from typing import Optional
 

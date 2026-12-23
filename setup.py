@@ -14,11 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from packaging.version import parse, Version
 from typing import List, Set
 import warnings
@@ -36,7 +41,7 @@ def run_instantiations(src_dir: str):
 
     for py_file in py_files:
         print(f"Running: {py_file}")
-        os.system(f"python {py_file}")
+        subprocess.run([sys.executable, str(py_file)], check=True)
 
 def get_instantiations(src_dir: str):
     # get all .cu files under src_dir
@@ -307,13 +312,13 @@ setup(
     long_description=open('README.md', encoding='utf-8').read(),  
     long_description_content_type='text/markdown', 
     url='https://github.com/thu-ml/SpargeAttn', 
-    license='BSD 3-Clause License', 
+    license='Apache-2.0', 
     python_requires='>=3.9', 
     classifiers=[  
         'Development Status :: 3 - Alpha', 
         'Intended Audience :: Developers',  
         'Topic :: Software Development :: Libraries :: Python Modules',
-        'License :: OSI Approved :: BSD License',
+        'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python :: 3', 
         'Programming Language :: Python :: 3.9',
         'Programming Language :: Python :: 3.10',

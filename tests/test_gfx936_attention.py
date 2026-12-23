@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
 """gfx936/gfx938/gfx92a 两次 INT8 MMAC 的数值回归测试，可直接用 unittest 运行。"""
 
 import unittest

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
 """验证 gfx936/gfx938/gfx92a INT8/INT4 SpargeAttn，可选对比 FlashAttention 的延迟。
 
 在仓库根目录运行 python -m tools.verify_gfx936_int8。

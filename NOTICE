@@ -1,0 +1,9 @@
+SpargeAttn-das
+Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+This product is derived from SpargeAttn (https://github.com/thu-ml/SpargeAttn,
+branch: main, commit: ae5b629ebb41e41f86b3ea2ab5a3283f13ac151a, Apache-2.0).
+Copyright (c) 2025 by SpargeAttn team.
+
+This product includes modifications by Hygon Information Technology Co., Ltd.
+See THIRD_PARTY_NOTICES.md for third-party component attributions.
