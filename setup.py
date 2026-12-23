@@ -16,6 +16,8 @@ limitations under the License.
 
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 from packaging.version import parse, Version
 from typing import List, Set
@@ -23,10 +25,7 @@ import warnings
 
 from setuptools import setup, find_packages
 import torch
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME
-
-HAS_SM90 = False
-SAGE2PP_ENABLED = True
+from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME, ROCM_HOME
 
 def run_instantiations(src_dir: str):
     base_path = Path(src_dir)
@@ -68,10 +67,6 @@ NVCC_FLAGS = [
 ABI = 1 if torch._C._GLIBCXX_USE_CXX11_ABI else 0
 CXX_FLAGS += [f"-D_GLIBCXX_USE_CXX11_ABI={ABI}"]
 NVCC_FLAGS += [f"-D_GLIBCXX_USE_CXX11_ABI={ABI}"]
-
-if CUDA_HOME is None:
-    raise RuntimeError(
-        "Cannot find CUDA_HOME. CUDA must be available to build the package.")
 
 def get_nvcc_cuda_version(cuda_dir: str) -> Version:
     """Get the CUDA version from nvcc.
@@ -119,90 +114,188 @@ def get_torch_arch_list() -> Set[str]:
             f"{valid_archs}.")
     return arch_list
 
-# First, check the TORCH_CUDA_ARCH_LIST environment variable.
-compute_capabilities = get_torch_arch_list()
-if not compute_capabilities:
-    # If TORCH_CUDA_ARCH_LIST is not defined or empty, target all available
-    # GPUs on the current machine.
-    device_count = torch.cuda.device_count()
-    for i in range(device_count):
-        major, minor = torch.cuda.get_device_capability(i)
-        if major < 8:
+def get_cuda_extensions():
+    if CUDA_HOME is None:
+        raise RuntimeError("Cannot find CUDA_HOME. CUDA must be available to build the package.")
+    cxx_flags = CXX_FLAGS.copy()
+    nvcc_flags = NVCC_FLAGS.copy()
+    HAS_SM90 = False
+    SAGE2PP_ENABLED = True
+
+    # First, check the TORCH_CUDA_ARCH_LIST environment variable.
+    compute_capabilities = get_torch_arch_list()
+    if not compute_capabilities:
+        # If TORCH_CUDA_ARCH_LIST is not defined or empty, target all available
+        # GPUs on the current machine.
+        device_count = torch.cuda.device_count()
+        for i in range(device_count):
+            major, minor = torch.cuda.get_device_capability(i)
+            if major < 8:
+                raise RuntimeError(
+                    "GPUs with compute capability below 8.0 are not supported.")
+            compute_capabilities.add(f"{major}.{minor}")
+
+    nvcc_cuda_version = get_nvcc_cuda_version(CUDA_HOME)
+    if not compute_capabilities:
+        raise RuntimeError("No GPUs found. Please specify the target GPU architectures or build on a machine with GPUs.")
+
+    # Validate the NVCC CUDA version.
+    if nvcc_cuda_version < Version("12.0"):
+        raise RuntimeError("CUDA 12.0 or higher is required to build the package.")
+    if nvcc_cuda_version < Version("12.4"):
+        if any(cc.startswith("8.9") for cc in compute_capabilities):
             raise RuntimeError(
-                "GPUs with compute capability below 8.0 are not supported.")
-        compute_capabilities.add(f"{major}.{minor}")
-
-nvcc_cuda_version = get_nvcc_cuda_version(CUDA_HOME)
-if not compute_capabilities:
-    raise RuntimeError("No GPUs found. Please specify the target GPU architectures or build on a machine with GPUs.")
-
-# Validate the NVCC CUDA version.
-if nvcc_cuda_version < Version("12.0"):
-    raise RuntimeError("CUDA 12.0 or higher is required to build the package.")
-if nvcc_cuda_version < Version("12.4"):
-    if any(cc.startswith("8.9") for cc in compute_capabilities):
-        raise RuntimeError(
-            "CUDA 12.4 or higher is required for compute capability 8.9.")
-    if any(cc.startswith("9.0") for cc in compute_capabilities):
-        raise RuntimeError(
-            "CUDA 12.4 or higher is required for compute capability 9.0.")
-if nvcc_cuda_version < Version("12.8"):
-    warnings.warn("CUDA 12.8 or higher is required for Sage2++")
-    SAGE2PP_ENABLED = False
-
-# Add target compute capabilities to NVCC flags.
-for capability in compute_capabilities:
-    num = capability.replace(".", "")
-    if num == '90':
-        num = '90a'
-        HAS_SM90 = True
-        CXX_FLAGS += ["-DHAS_SM90"]
-    if num == '80' or num == '86' or num == '87':
+                "CUDA 12.4 or higher is required for compute capability 8.9.")
+        if any(cc.startswith("9.0") for cc in compute_capabilities):
+            raise RuntimeError(
+                "CUDA 12.4 or higher is required for compute capability 9.0.")
+    if nvcc_cuda_version < Version("12.8"):
+        warnings.warn("CUDA 12.8 or higher is required for Sage2++")
         SAGE2PP_ENABLED = False
-    
-    NVCC_FLAGS += ["-gencode", f"arch=compute_{num},code=sm_{num}"]
-    if capability.endswith("+PTX"):
-        NVCC_FLAGS += ["-gencode", f"arch=compute_{num},code=compute_{num}"]
 
-if SAGE2PP_ENABLED:
-    CXX_FLAGS += ["-DSAGE2PP_ENABLED"]
+    # Add target compute capabilities to NVCC flags.
+    for capability in compute_capabilities:
+        num = capability.replace(".", "")
+        if num == '90':
+            num = '90a'
+            HAS_SM90 = True
+            cxx_flags += ["-DHAS_SM90"]
+        if num == '80' or num == '86' or num == '87':
+            SAGE2PP_ENABLED = False
 
-ext_modules = []
+        nvcc_flags += ["-gencode", f"arch=compute_{num},code=sm_{num}"]
+        if capability.endswith("+PTX"):
+            nvcc_flags += ["-gencode", f"arch=compute_{num},code=compute_{num}"]
 
-run_instantiations("csrc/qattn/instantiations_sm80")
-run_instantiations("csrc/qattn/instantiations_sm89")
-run_instantiations("csrc/qattn/instantiations_sm90")
+    if SAGE2PP_ENABLED:
+        cxx_flags += ["-DSAGE2PP_ENABLED"]
 
-sources = [
-    "csrc/qattn/pybind.cpp",
-    "csrc/qattn/qk_int_sv_f16_cuda_sm80.cu",
-    "csrc/qattn/qk_int_sv_f8_cuda_sm89.cu",
-] + get_instantiations("csrc/qattn/instantiations_sm80") + get_instantiations("csrc/qattn/instantiations_sm89")
+    ext_modules = []
 
-if HAS_SM90:
-    sources += ["csrc/qattn/qk_int_sv_f8_cuda_sm90.cu", ]
-    sources += get_instantiations("csrc/qattn/instantiations_sm90")
+    run_instantiations("csrc/qattn/instantiations_sm80")
+    run_instantiations("csrc/qattn/instantiations_sm89")
+    run_instantiations("csrc/qattn/instantiations_sm90")
 
-qattn_extension = CUDAExtension(
-    name="spas_sage_attn._qattn",
-    sources=sources,
-    extra_compile_args={
-        "cxx": CXX_FLAGS,
-        "nvcc": NVCC_FLAGS,
-    },
-    extra_link_args=['-lcuda'],
-)
-ext_modules.append(qattn_extension)
+    sources = [
+        "csrc/qattn/pybind.cpp",
+        "csrc/qattn/qk_int_sv_f16_cuda_sm80.cu",
+        "csrc/qattn/qk_int_sv_f8_cuda_sm89.cu",
+    ] + get_instantiations("csrc/qattn/instantiations_sm80") + get_instantiations("csrc/qattn/instantiations_sm89")
 
-fused_extension = CUDAExtension(
-    name="spas_sage_attn._fused",
-    sources=["csrc/fused/pybind.cpp", "csrc/fused/fused.cu"],
-    extra_compile_args={
-        "cxx": CXX_FLAGS,
-        "nvcc": NVCC_FLAGS,
-    },
-)
-ext_modules.append(fused_extension)
+    if HAS_SM90:
+        sources += ["csrc/qattn/qk_int_sv_f8_cuda_sm90.cu", ]
+        sources += get_instantiations("csrc/qattn/instantiations_sm90")
+
+    qattn_extension = CUDAExtension(
+        name="spas_sage_attn._qattn",
+        sources=sources,
+        extra_compile_args={
+            "cxx": cxx_flags,
+            "nvcc": nvcc_flags,
+        },
+        extra_link_args=['-lcuda'],
+    )
+    ext_modules.append(qattn_extension)
+
+    fused_extension = CUDAExtension(
+        name="spas_sage_attn._fused",
+        sources=["csrc/fused/pybind.cpp", "csrc/fused/fused.cu"],
+        extra_compile_args={
+            "cxx": cxx_flags,
+            "nvcc": nvcc_flags,
+        },
+    )
+    ext_modules.append(fused_extension)
+    return ext_modules
+
+
+SUPPORTED_DTK_ARCHS = ("gfx936", "gfx938", "gfx92a")
+
+
+def _get_dtk_archs():
+    override = os.environ.get("SPARGE_GFX_ARCHS") or os.environ.get("PYTORCH_ROCM_ARCH")
+    if override is None:
+        return SUPPORTED_DTK_ARCHS
+
+    archs = tuple(dict.fromkeys(part for part in re.split(r"[\s,;]+", override) if part))
+    if not archs or any(arch not in SUPPORTED_DTK_ARCHS for arch in archs):
+        raise ValueError(f"Expected a subset of {SUPPORTED_DTK_ARCHS} in the DTK architecture list, got {override!r}")
+    return archs
+
+
+def _find_dtk_aicc():
+    override = os.environ.get("SPARGE_GFX936_COMPILER")
+    if override:
+        return override
+    found = shutil.which("aicc")
+    if found:
+        return found
+    if ROCM_HOME:
+        for rel in ("bin/aicc", "aillvm/bin/aicc"):
+            cand = Path(ROCM_HOME) / rel
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return None
+
+
+class DtkBuildExtension(BuildExtension):
+    """在 DTK 环境下优先调用 aicc，缺少时使用 PyTorch 默认的 hipcc。"""
+
+    def build_extensions(self):
+        aicc = _find_dtk_aicc()
+        if not aicc:
+            return super().build_extensions()
+        import torch.utils.cpp_extension as cpp_ext
+
+        prev_nvcc = os.environ.get("PYTORCH_NVCC")
+        prev_get_hipcc = getattr(cpp_ext, "_get_hipcc_path", None)
+        os.environ["PYTORCH_NVCC"] = aicc
+        if prev_get_hipcc is not None:
+            cpp_ext._get_hipcc_path = lambda: aicc
+        try:
+            return super().build_extensions()
+        finally:
+            if prev_nvcc is None:
+                os.environ.pop("PYTORCH_NVCC", None)
+            else:
+                os.environ["PYTORCH_NVCC"] = prev_nvcc
+            if prev_get_hipcc is not None:
+                cpp_ext._get_hipcc_path = prev_get_hipcc
+
+
+def get_dtk_extensions():
+    # ROCm/DTK 的 PyTorch 仍通过 CUDAExtension / nvcc 参数槽调用 aicc 或 hipcc。
+    if ROCM_HOME is None:
+        raise RuntimeError("Cannot find ROCM_HOME or ROCM_PATH for the DTK build.")
+    aicc = _find_dtk_aicc()
+    device_flags = ["-O3", *(f"--offload-arch={arch}" for arch in _get_dtk_archs())]
+    if aicc:
+        device_flags += [
+            "-fno-gpu-rdc",
+            "-mcode-object-version=5",
+        ]
+    return [
+        CUDAExtension(
+            name="spas_sage_attn._qattn",
+            sources=[
+                "csrc/qattn/pybind.cpp",
+                "csrc/qattn/qk_int8_sv_int8_cuda_gfx936.cu",
+                "csrc/qattn/qk_int8_sv_b16_cuda_gfx936.cu",
+                "csrc/qattn/qk_int8_sv_fp8_cuda_gfx938.cu",
+                "csrc/qattn/qk_int4_sv_uint8_cuda_gfx936.cu",
+                "csrc/qattn/varlen_gfx936.cpp",
+            ],
+            define_macros=[("SPARGE_DTK", None)],
+            extra_compile_args={
+                "cxx": ["-O3"],
+                "nvcc": device_flags,
+            },
+        )
+    ]
+
+
+ext_modules = get_dtk_extensions() if torch.version.hip is not None else get_cuda_extensions()
+build_ext_cls = DtkBuildExtension if torch.version.hip is not None else BuildExtension
 
 setup(
     name='spas_sage_attn', 
@@ -228,5 +321,5 @@ setup(
         'Operating System :: OS Independent',
     ],
     ext_modules=ext_modules,
-    cmdclass={"build_ext": BuildExtension},
+    cmdclass={"build_ext": build_ext_cls},
 )

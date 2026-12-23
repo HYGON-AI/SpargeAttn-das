@@ -159,7 +159,7 @@ def qk_quantize(
     tl.store(scale_ptrs, scale)
 
 @triton.jit
-def triton_bmm_pool_sim_simmean_fuse_quant(
+def triton_bmm_pool_sim_simmean(
     x_ptr,
     xm_ptr,
     pool_ptr,
@@ -170,7 +170,9 @@ def triton_bmm_pool_sim_simmean_fuse_quant(
     N: tl.constexpr,
     D: tl.constexpr,
     BS: tl.constexpr,
-    fuse_mean: tl.constexpr
+    fuse_mean: tl.constexpr,
+    store_similarity: tl.constexpr = False,
+    quantize: tl.constexpr = True,
 ):
     b, h, nb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     B, H, NB = tl.num_programs(0), tl.num_programs(1), tl.num_programs(2)
@@ -178,7 +180,7 @@ def triton_bmm_pool_sim_simmean_fuse_quant(
     block_offset = b * H * N * D + h * N * D + nb * BS * D
     xmask = (nb*BS + tl.arange(0, BS)[:, None]) < N
     x_ptrs = x_ptr + block_offset + tl.arange(0, BS)[:, None] * D + tl.arange(0, D)[None, :]
-    x = tl.load(x_ptrs, mask = xmask)
+    x = tl.load(x_ptrs, mask=xmask, other=0)
     BS_ = BS if (N - nb*BS) >= BS else (N - nb*BS)
 
     if fuse_mean:
@@ -187,68 +189,50 @@ def triton_bmm_pool_sim_simmean_fuse_quant(
         x -= x_mean
         x = tl.where(xmask, x, 0)
 
-    cur_h1 = tl.load(simthreshd1 + h)
     x_fp32 = x.to(tl.float32)
 
     pool = (tl.sum(x_fp32, axis=0) / BS_)
     x_norm = tl.sqrt(tl.sum(x_fp32 * x_fp32, axis=1, keep_dims=True))
-    x = (x / x_norm).to(tl.float16)  # norm at D dim
+    x = (x_fp32 / tl.where(x_norm > 0, x_norm, 1.0)).to(tl.float16)
     
     grams = tl.dot(x, tl.trans(x))
     sum_value = tl.sum(grams).to(tl.float32)
-    cur_sim = (sum_value / (BS_ * BS_)) > cur_h1
+    similarity = sum_value / (BS_ * BS_)
 
     pool_block_offset = b * H * NB * D + h * NB * D + nb * D
     tl.store(pool_ptr + pool_block_offset + tl.arange(0, D), pool)
     sim_offset = b * H * NB + h * NB + nb
-    tl.store(sim_ptr + sim_offset, cur_sim)
+    if store_similarity:
+        tl.store(sim_ptr + sim_offset, similarity)
+    else:
+        cur_h1 = tl.load(simthreshd1 + h)
+        tl.store(sim_ptr + sim_offset, similarity > cur_h1)
 
-    scale = tl.max(tl.abs(x_fp32)) / 127.
-    scale += 0.0000001
-    x_int8 = x_fp32 / scale
-    x_int8 += 0.5 * tl.where(x_int8 >= 0, 1, -1)
-    x_int8 = x_int8.to(tl.int8)
-    x_quant_ptrs = x_quant_ptr + block_offset + tl.arange(0, BS)[:, None] * D + tl.arange(0, D)[None, :]
-    scale_ptrs = scale_ptr + b * H * NB + h * NB + nb
-    tl.store(x_quant_ptrs, x_int8, mask = xmask)
-    tl.store(scale_ptrs, scale)
+    # gfx936/gfx938 的 Stage 1 只特化池化和相似度，省去 INT8 计算和写回。
+    if quantize:
+        scale = tl.max(tl.abs(x_fp32)) / 127.
+        scale += 0.0000001
+        x_int8 = x_fp32 / scale
+        x_int8 += 0.5 * tl.where(x_int8 >= 0, 1, -1)
+        x_int8 = x_int8.to(tl.int8)
+        x_quant_ptrs = x_quant_ptr + block_offset + tl.arange(0, BS)[:, None] * D + tl.arange(0, D)[None, :]
+        scale_ptrs = scale_ptr + b * H * NB + h * NB + nb
+        tl.store(x_quant_ptrs, x_int8, mask=xmask)
+        tl.store(scale_ptrs, scale)
 
-@triton.jit
-def triton_bmm_pool_sim_simmean(x_ptr, pool_ptr, sim_ptr, simthreshd1, N: tl.constexpr, D: tl.constexpr, BS: tl.constexpr):
-    b, h, nb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    B, H, NB = tl.num_programs(0), tl.num_programs(1), tl.num_programs(2)
 
-    block_offset = b * H * N * D + h * N * D + nb * BS * D
-    xmask = (nb*BS + tl.arange(0, BS)[:, None]) < N
-    x_ptrs = x_ptr + block_offset + tl.arange(0, BS)[:, None] * D + tl.arange(0, D)[None, :]
-    x = tl.load(x_ptrs, mask = xmask)
-    BS_ = BS if (N - nb*BS) >= BS else (N - nb*BS)
-
-    cur_h1 = tl.load(simthreshd1 + h)
-    x_fp32 = x.to(tl.float32)
-    pool = (tl.sum(x_fp32, axis=0) / BS_)
-    x_norm = tl.sqrt(tl.sum(x_fp32 * x_fp32, axis=1, keep_dims=True))
-    x = (x / x_norm).to(tl.float16)  # norm at D dim
-    
-    grams = tl.dot(x, tl.trans(x))
-    sum_value = tl.sum(grams).to(tl.float32)
-    cur_sim = (sum_value / (BS_ * BS_)) > cur_h1
-
-    pool_block_offset = b * H * NB * D + h * NB * D + nb * D
-    tl.store(pool_ptr + pool_block_offset + tl.arange(0, D), pool)
-    sim_offset = b * H * NB + h * NB + nb
-    tl.store(sim_ptr + sim_offset, cur_sim)
-    
-    
-def get_pool_sim_triton_simmean(x, block_size, simthreshd1):
+def get_pool_sim_triton_simmean(x, block_size, simthreshd1, store_similarity=False):
     x = x.contiguous()
     B, H, N, D = x.shape
-    nblock = (N + block_size - 1) // block_size  # Number of blocks per feature map
+    nblock = (N + block_size - 1) // block_size
     pool = torch.empty((B, H, nblock, D), device=x.device, dtype=x.dtype)
-    sim_blocks = torch.empty((B, H, nblock), device=x.device, dtype=torch.bool)
+    sim_dtype = torch.float32 if store_similarity else torch.bool
+    sim_blocks = torch.empty((B, H, nblock), device=x.device, dtype=sim_dtype)
     grid = (B, H, nblock)
-    # Launch kernel
-    triton_bmm_pool_sim_simmean[grid](x, pool, sim_blocks, simthreshd1, N=N, D=D, BS=block_size)
+    triton_bmm_pool_sim_simmean[grid](
+        x, None, pool, sim_blocks, None, None, simthreshd1, N=N, D=D,
+        BS=block_size, fuse_mean=False, store_similarity=store_similarity, quantize=False,
+    )
     return pool, sim_blocks
  
 #todo(xingyang): wrapper for tensor quantization
@@ -267,16 +251,20 @@ def get_vanilla_qk_quant(q, k, km=None, BLKQ=128, BLKK=64):
     k_int8, k_scale = get_quant(k, km, BLKK)
     return q_int8, q_scale, k_int8, k_scale
 
-def get_pool_sim_triton_simmean_fuse_quant(x, x_mean, block_size, simthreshd1):
+def get_pool_sim_triton_simmean_fuse_quant(x, x_mean, block_size, simthreshd1, store_similarity=False):
     x = x.contiguous()
     B, H, N, D = x.shape
     nblock = (N + block_size - 1) // block_size  # Number of blocks per feature map
     pool = torch.empty((B, H, nblock, D), device=x.device, dtype=x.dtype)
-    sim_blocks = torch.empty((B, H, nblock), device=x.device, dtype=torch.bool)
+    sim_dtype = torch.float32 if store_similarity else torch.bool
+    sim_blocks = torch.empty((B, H, nblock), device=x.device, dtype=sim_dtype)
     x_quant = torch.empty(x.shape, device=x.device, dtype=torch.int8)
     x_scale = torch.empty((B, H, nblock), device=x.device, dtype=torch.float32)
     grid = (B, H, nblock)
-    triton_bmm_pool_sim_simmean_fuse_quant[grid](x, x_mean, pool, sim_blocks, x_quant, x_scale, simthreshd1, N=N, D=D, BS=block_size, fuse_mean=(True if x_mean is not None else False))
+    triton_bmm_pool_sim_simmean[grid](
+        x, x_mean, pool, sim_blocks, x_quant, x_scale, simthreshd1, N=N, D=D,
+        BS=block_size, fuse_mean=x_mean is not None, store_similarity=store_similarity,
+    )
     return pool, sim_blocks, x_quant, x_scale
 
 @triton.jit
@@ -316,109 +304,91 @@ def fill_causal_mask_triton(mask, BqdivBk:float):
     return mask
 
 
-def get_block_map_meansim(q, k, is_causal=False, BLKQ=128, BLKK=64, simthreshd1=0.1, cdfthreshd=0.9, topk=None, is_sparse=True, return_lut=False, attention_sink=False):
-    assert (cdfthreshd is None and topk is not None) \
-        or (cdfthreshd is not None and topk is None), "Only one of cdfthreshd and topk can be set."
-
-    Headnum = q.size(1)
-    simthreshd1 = hyperparameter_check(simthreshd1, Headnum, q.device)
+def _meansim_head_thresholds(q, simthreshd1, cdfthreshd, topk):
+    assert (cdfthreshd is None) != (topk is None), "Only one of cdfthreshd and topk can be set."
+    heads = q.size(1)
+    simthreshd1 = hyperparameter_check(simthreshd1, heads, q.device)
     if cdfthreshd is not None:
-        cdfthreshd = hyperparameter_check(cdfthreshd, Headnum, q.device)
+        cdfthreshd = hyperparameter_check(cdfthreshd, heads, q.device)
     if topk is not None:
-        topk = hyperparameter_check(topk, Headnum, q.device)
-    nq = (q.shape[-2] + BLKQ - 1) // BLKQ
-    nk = (k.shape[-2] + BLKK - 1) // BLKK
+        topk = hyperparameter_check(topk, heads, q.device)
+    return simthreshd1, cdfthreshd, topk
+
+
+def _select_meansim_blocks(
+    pooled_qblocks, pooled_kblocks, sim_qblocks, sim_kblocks,
+    simthreshd1, cdfthreshd, topk, is_causal, query_block_size, kv_block_size, attention_sink,
+    causal_seqlens,
+):
+    # GQA 只将池化和相似度映射到各 Q 头。每个 Q 头对同一 KV 块可使用不同阈值。
+    if pooled_qblocks.size(1) != pooled_kblocks.size(1):
+        group_size = pooled_qblocks.size(1) // pooled_kblocks.size(1)
+        pooled_kblocks = pooled_kblocks.repeat_interleave(group_size, dim=1)
+        sim_kblocks = sim_kblocks.repeat_interleave(group_size, dim=1) > simthreshd1[None, :, None]
+
+    key_similarity = sim_kblocks.unsqueeze(-2)
+    scores = pooled_qblocks @ pooled_kblocks.transpose(-1, -2) * pooled_qblocks.size(-1) ** -0.5
+    scores.masked_fill_(~key_similarity, -torch.inf)
+    batch, heads, query_blocks, kv_blocks = scores.shape
+    if is_causal:
+        if causal_seqlens is None:
+            empty_mask = torch.empty(query_blocks, kv_blocks, device=scores.device, dtype=torch.bool)
+            causal_mask = fill_causal_mask_triton(empty_mask, query_block_size / kv_block_size)
+        else:
+            q_length, kv_length = causal_seqlens
+            q_ends = ((torch.arange(query_blocks, device=scores.device) + 1) * query_block_size).clamp(max=q_length)
+            kv_starts = torch.arange(kv_blocks, device=scores.device) * kv_block_size
+            causal_mask = kv_starts < (q_ends + kv_length - q_length)[:, None]
+        scores.masked_fill_(~causal_mask, -torch.inf)
+    sorted_score = scores.softmax(-1).sort(dim=-1, descending=True, stable=True)
+    if cdfthreshd is not None:
+        cdf = sorted_score.values.cumsum(dim=-1)
+        threshold = cdfthreshd.view(1, heads, 1, 1).expand(batch, -1, query_blocks, 1).contiguous()
+        num_to_select = torch.searchsorted(cdf, threshold, right=True).squeeze(-1)
+    else:
+        topk_count = (topk * kv_blocks).to(torch.int64).view(1, heads, 1)
+        num_to_select = topk_count.expand(batch, -1, query_blocks).contiguous()
+
+    # 低相似度块直接保留，其余块使用池化分数选取。因果掩码约束两部分。
+    final_map = ~key_similarity | ~sim_qblocks.unsqueeze(-1)
+    final_map = fill_block_map_triton(final_map, num_to_select, sorted_score.indices)
+    if is_causal:
+        final_map &= causal_mask
+    if attention_sink:
+        final_map[:, :, :, 0] = causal_mask[:, 0] if is_causal and causal_seqlens is not None else True
+    return final_map
+
+
+def get_block_map_meansim(q, k, is_causal=False, BLKQ=128, BLKK=64, simthreshd1=0.1, cdfthreshd=0.9, topk=None, is_sparse=True, return_lut=False, attention_sink=False, *, causal_bottom_right=False):
+    """计算块稀疏表，仅对输入做均值池化、相似度计算和选块。"""
+    simthreshd1, cdfthreshd, topk = _meansim_head_thresholds(q, simthreshd1, cdfthreshd, topk)
     pooled_qblocks, sim_qblocks = get_pool_sim_triton_simmean(q, BLKQ, simthreshd1)
-    pooled_kblocks, sim_kblocks = get_pool_sim_triton_simmean(k, BLKK, simthreshd1)
+    pooled_kblocks, sim_kblocks = get_pool_sim_triton_simmean(
+        k, BLKK, simthreshd1, store_similarity=q.size(1) != k.size(1),
+    )
+    final_map = _select_meansim_blocks(
+        pooled_qblocks, pooled_kblocks, sim_qblocks, sim_kblocks, simthreshd1, cdfthreshd, topk,
+        is_causal, BLKQ, BLKK, attention_sink,
+        (q.size(2), k.size(2)) if causal_bottom_right else None,
+    )
+    return block_map_lut_triton(final_map) if return_lut else final_map
 
-    sim_kblocks = sim_kblocks.unsqueeze(-2).expand(-1, -1, nq, -1)  # faster than repeat
-    sim_qblocks = sim_qblocks.unsqueeze(-1).expand(-1, -1, -1, nk)
-    pooled_score = pooled_qblocks @ pooled_kblocks.transpose(-1, -2) * q.shape[-1] ** -0.5
-    pooled_score[~sim_kblocks] = -torch.inf
-    if is_causal:
-        nq = pooled_qblocks.shape[-2]
-        nk = pooled_kblocks.shape[-2]
-        empty_mask = torch.empty(nq, nk, device=q.device, dtype=torch.bool)
-        causal_mask = fill_causal_mask_triton(empty_mask, BLKQ / BLKK)
-        pooled_score = pooled_score.masked_fill(~causal_mask[None, None, ...], -torch.inf)
-    pooled_score = pooled_score.softmax(-1)
-    sorted_score = torch.sort(pooled_score, dim=-1, descending=True)
-    cdf = torch.cumsum(sorted_score.values, dim=-1)
-    B, H, Q, K = cdf.shape
-    if cdfthreshd is not None:
-        cdfthreshd_ts = cdfthreshd.view(1, H, 1, 1)
-        cdfthreshd_ts = cdfthreshd_ts.expand(B, -1, Q, 1).contiguous()
-        num_to_select = torch.searchsorted(cdf, cdfthreshd_ts, right=True).squeeze(-1)
-    else:
-        num_to_select = (topk * K).to(torch.int64).view(1, H, 1).expand(B, -1, Q).contiguous()
 
-    final_map = torch.zeros_like(pooled_score, dtype=torch.bool)
-    final_map[~sim_kblocks] = 1
-    final_map[~sim_qblocks] = 1
-    final_map = fill_block_map_triton(final_map, num_to_select, sorted_score.indices)
-    if is_causal:
-        final_map = final_map * causal_mask[None, None, ...]
-
-    if attention_sink:
-        final_map[:, :, :, 0] = 1
-    
-    if not return_lut:
-        return final_map
-    else:
-        lut, valid_block_num = block_map_lut_triton(final_map)
-        return lut, valid_block_num
-
-def get_block_map_meansim_fuse_quant(q, k, km=None, is_causal=False, BLKQ=128, BLKK=64, simthreshd1=0.1, cdfthreshd=0.9, topk=None, is_sparse=True, return_lut=False, attention_sink=False):
-    assert (cdfthreshd is None and topk is not None) \
-        or (cdfthreshd is not None and topk is None), "Only one of cdfthreshd and topk can be set."
-    
-    Headnum = q.size(1)
-    simthreshd1 = hyperparameter_check(simthreshd1, Headnum, q.device)
-    if cdfthreshd is not None:
-        cdfthreshd = hyperparameter_check(cdfthreshd, Headnum, q.device)
-    if topk is not None:
-        topk = hyperparameter_check(topk, Headnum, q.device)
-    nq = (q.shape[-2] + BLKQ - 1) // BLKQ
-    nk = (k.shape[-2] + BLKK - 1) // BLKK
+def get_block_map_meansim_fuse_quant(q, k, km=None, is_causal=False, BLKQ=128, BLKK=64, simthreshd1=0.1, cdfthreshd=0.9, topk=None, is_sparse=True, return_lut=False, attention_sink=False, *, causal_bottom_right=False):
+    simthreshd1, cdfthreshd, topk = _meansim_head_thresholds(q, simthreshd1, cdfthreshd, topk)
     pooled_qblocks, sim_qblocks, q_int8, q_scale = get_pool_sim_triton_simmean_fuse_quant(q, None, BLKQ, simthreshd1)
-    pooled_kblocks, sim_kblocks, k_int8, k_scale = get_pool_sim_triton_simmean_fuse_quant(k, km, BLKK, simthreshd1)
-
-    sim_kblocks = sim_kblocks.unsqueeze(-2).expand(-1, -1, nq, -1)  # faster than repeat
-    sim_qblocks = sim_qblocks.unsqueeze(-1).expand(-1, -1, -1, nk)
-    pooled_score = pooled_qblocks @ pooled_kblocks.transpose(-1, -2) * q.shape[-1] ** -0.5
-    pooled_score[~sim_kblocks] = -torch.inf
-    if is_causal:
-        nq = pooled_qblocks.shape[-2]
-        nk = pooled_kblocks.shape[-2]
-        empty_mask = torch.empty(nq, nk, device=q.device, dtype=torch.bool)
-        causal_mask = fill_causal_mask_triton(empty_mask, BLKQ / BLKK)
-        pooled_score = pooled_score.masked_fill(~causal_mask[None, None, ...], -torch.inf)
-    pooled_score = pooled_score.softmax(-1)
-    sorted_score = torch.sort(pooled_score, dim=-1, descending=True)
-    cdf = torch.cumsum(sorted_score.values, dim=-1)
-    B, H, Q, K = cdf.shape
-    if cdfthreshd is not None:
-        cdfthreshd_ts = cdfthreshd.view(1, H, 1, 1)
-        cdfthreshd_ts = cdfthreshd_ts.expand(B, -1, Q, 1).contiguous()
-        num_to_select = torch.searchsorted(cdf, cdfthreshd_ts, right=True).squeeze(-1)
-    else:
-        num_to_select = (topk * K).to(torch.int64).view(1, H, 1).expand(B, -1, Q).contiguous()
-    
-    final_map = torch.zeros_like(pooled_score, dtype=torch.bool)
-    final_map[~sim_kblocks] = 1
-    final_map[~sim_qblocks] = 1
-    final_map = fill_block_map_triton(final_map, num_to_select, sorted_score.indices)
-    if is_causal:
-        final_map = final_map * causal_mask[None, None, ...]
-
-    if attention_sink:
-        final_map[:, :, :, 0] = 1
-    
-    if not return_lut:
-        return final_map, q_int8, q_scale, k_int8, k_scale
-    else:
+    pooled_kblocks, sim_kblocks, k_int8, k_scale = get_pool_sim_triton_simmean_fuse_quant(
+        k, km, BLKK, simthreshd1, store_similarity=q.size(1) != k.size(1),
+    )
+    final_map = _select_meansim_blocks(
+        pooled_qblocks, pooled_kblocks, sim_qblocks, sim_kblocks, simthreshd1, cdfthreshd, topk,
+        is_causal, BLKQ, BLKK, attention_sink,
+        (q.size(2), k.size(2)) if causal_bottom_right else None,
+    )
+    if return_lut:
         lut, valid_block_num = block_map_lut_triton(final_map)
         return lut, valid_block_num, q_int8, q_scale, k_int8, k_scale
+    return final_map, q_int8, q_scale, k_int8, k_scale
 
 
 def block_map_to_mask(block_map, BLKQ=128, BLKK=64):

@@ -159,6 +159,8 @@ class SparseAttentionMeansim(nn.Module):
                 is_causal=is_causal,
                 cdfthreshd=cdfthreshd,
                 smooth_k=smooth_k,
+                tensor_layout="HND",
+                output_dtype=torch.bfloat16 if qi.dtype == torch.bfloat16 else torch.float16,
                 return_sparsity=True,
                 simthreshd1=simthreshd1 if simthreshd1 is not None else self.simthreshd1,
                 pvthreshd=cur_pvthreshd,
@@ -190,6 +192,8 @@ class SparseAttentionMeansim(nn.Module):
                 is_causal=is_causal,
                 cdfthreshd=cur_cdfthreshd,
                 smooth_k=smooth_k,
+                tensor_layout="HND",
+                output_dtype=torch.bfloat16 if qi.dtype == torch.bfloat16 else torch.float16,
                 return_sparsity=True,
                 simthreshd1=simthreshd1 if simthreshd1 is not None else self.simthreshd1,
             )
@@ -210,6 +214,7 @@ class SparseAttentionMeansim(nn.Module):
 
     @torch.no_grad()
     def autotune(self, qi, ki, vi, head_idx, mask=None, is_causal=False, smooth_k=True):
+        """Tune a single head using HND inputs."""
         qi = qi.to(torch.cuda.current_device())
         ki = ki.to(torch.cuda.current_device())
         vi = vi.to(torch.cuda.current_device())
@@ -291,12 +296,16 @@ class SparseAttentionMeansim(nn.Module):
         mask=None,
         is_causal=False,
         scale=None,
-        tensor_layout="HND",
+        tensor_layout="NHD",
         tune_mode=False,
         smooth_k=True,
         return_sparsity=False,
+        *,
+        output_dtype=torch.bfloat16,
     ):
-        assert len(q.shape) == 4, "q should be 4-d tensor with B, H, L, D"
+        """Apply tuned attention, with NHD inputs and BF16 output by default."""
+        assert tensor_layout in ("NHD", "HND")
+        assert q.ndim == 4, "q must be a 4D tensor in the requested layout"
             
         if os.environ.get("TUNE_MODE", "") != "" or tune_mode:
             if tensor_layout == 'NHD':
@@ -336,6 +345,8 @@ class SparseAttentionMeansim(nn.Module):
             if tensor_layout == 'NHD':
                 o = rearrange(o, '... H L D -> ... L H D')
             torch.cuda.empty_cache()
+            o = o.to(dtype=output_dtype)
+            return (o, 0.0) if return_sparsity else o
         else:
             assert self.cdfthreshd is not None, "attention hyperparameters should be tuned first"
             kernel = self.kernel_selection()
@@ -348,6 +359,7 @@ class SparseAttentionMeansim(nn.Module):
                 smooth_k=smooth_k,
                 scale=scale,
                 tensor_layout=tensor_layout,
+                output_dtype=output_dtype,
                 cdfthreshd=self.cdfthreshd,
                 simthreshd1=self.simthreshd1,
                 pvthreshd=self.pvthreshd.float(),

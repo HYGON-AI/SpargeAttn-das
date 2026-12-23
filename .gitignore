@@ -7,3 +7,7 @@ spas_sage_attn.egg-info
 .DS_Store
 inst*.cu
 /unit_test
+
+csrc/qattn/*hip.h
+csrc/qattn/*.hip
+csrc/qattn/*hip.cpp

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -22,7 +22,7 @@ from diffusers.utils import logging
 from diffusers.models.attention_dispatch import dispatch_attention_fn
 
 from diffusers.models.transformers.transformer_wan import _get_qkv_projections, _get_added_kv_projections, WanAttention
-from spas_sage_attn import spas_sage2_attn_meansim_cuda, spas_sage2_attn_meansim_topk_cuda
+from spas_sage_attn.core import spas_sage2_attn_meansim_cuda, spas_sage2_attn_meansim_topk_cuda
 
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
@@ -31,10 +31,15 @@ logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 class SpargeWanAttnProcessor:
     _attention_backend = None
 
-    def __init__(self, idx: int, mode: str, value: Optional[float] = None):
+    def __init__(
+        self, idx: int, mode: str, value: Optional[float] = None, *, pvthreshd: float = 50.0,
+        topk_attention: Callable[..., torch.Tensor] = spas_sage2_attn_meansim_topk_cuda,
+    ):
         self.idx = idx
         self.mode = mode
         self.value = value
+        self.pvthreshd = pvthreshd
+        self.topk_attention = topk_attention
         if not hasattr(F, "scaled_dot_product_attention"):
             raise ImportError(
                 "WanAttnProcessor requires PyTorch 2.0. To use it, please upgrade PyTorch to version 2.0 or higher."
@@ -112,20 +117,36 @@ class SpargeWanAttnProcessor:
         )
 
         if use_sparge and self.mode != "full":
-            # Convert to HND explicitly to avoid internal rearrange; Make sure tensors are contiguous
-            q_hnd = query.permute(0, 2, 1, 3).contiguous()  # [B, H, N, D]
-            k_hnd = key.permute(0, 2, 1, 3).contiguous()
-            v_hnd = value.permute(0, 2, 1, 3).contiguous()
-            # Call Sparge in HND layout with only the necessary args
-            if self.mode == "cdfthreshd":
-                o_hnd = spas_sage2_attn_meansim_cuda(
-                    q_hnd, k_hnd, v_hnd,
-                    # simthreshd1=-0.1,
-                    cdfthreshd=self.value,
+            if (
+                self.mode == "topk"
+                and getattr(self.topk_attention, "keywords", {}).get("precision") in ("int4", "int8", "int8_bf16")
+                and query.dtype in (torch.float16, torch.bfloat16)
+            ):
+                # gfx936/gfx938 融合路径原生支持 NHD 与 BF16/FP16，免去 4 次转置与 2 次 dtype 转换。
+                hidden_states = self.topk_attention(
+                    query, key, value, topk=self.value, pvthreshd=self.pvthreshd,
+                    tensor_layout="NHD", output_dtype=query.dtype,
                 )
             else:
-                o_hnd = spas_sage2_attn_meansim_topk_cuda(q_hnd, k_hnd, v_hnd, topk=self.value)
-            hidden_states = o_hnd.permute(0, 2, 1, 3).contiguous()
+                # Convert to HND explicitly to avoid internal rearrange; Make sure tensors are contiguous
+                q_hnd = query.permute(0, 2, 1, 3).contiguous()  # [B, H, N, D]
+                k_hnd = key.permute(0, 2, 1, 3).contiguous()
+                v_hnd = value.permute(0, 2, 1, 3).contiguous()
+                output_dtype = torch.bfloat16 if query.dtype == torch.bfloat16 else torch.float16
+                # Call Sparge in HND layout with only the necessary args
+                if self.mode == "cdfthreshd":
+                    o_hnd = spas_sage2_attn_meansim_cuda(
+                        q_hnd, k_hnd, v_hnd,
+                        # simthreshd1=-0.1,
+                        cdfthreshd=self.value,
+                        tensor_layout="HND", output_dtype=output_dtype,
+                    )
+                else:
+                    o_hnd = self.topk_attention(
+                        q_hnd, k_hnd, v_hnd, topk=self.value, pvthreshd=self.pvthreshd,
+                        tensor_layout="HND", output_dtype=output_dtype,
+                    )
+                hidden_states = o_hnd.permute(0, 2, 1, 3).contiguous()
         else:
             hidden_states = dispatch_attention_fn(
                 query,
@@ -152,10 +173,15 @@ def set_sparge_wan(
     model: WanTransformer3DModel,
     mode: str = None,
     value: Optional[float] = None,
+    *,
+    pvthreshd: float = 50.0,
+    topk_attention: Callable[..., torch.Tensor] = spas_sage2_attn_meansim_topk_cuda,
 ):
     for idx, block in enumerate(model.blocks):
         origin_processor = block.attn1.get_processor()
-        processor = SpargeWanAttnProcessor(idx=idx, mode=mode, value=value)
+        processor = SpargeWanAttnProcessor(
+            idx=idx, mode=mode, value=value, pvthreshd=pvthreshd, topk_attention=topk_attention,
+        )
         block.attn1.set_processor(processor)
         if not hasattr(block.attn1, "origin_processor"):
             block.attn1.origin_processor = origin_processor

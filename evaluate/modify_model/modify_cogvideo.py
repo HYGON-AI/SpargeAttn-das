@@ -66,7 +66,10 @@ class SageAttnCogVideoXAttnProcessor:
             if not attn.is_cross_attention:
                 key[:, :, text_seq_length:] = apply_rotary_emb(key[:, :, text_seq_length:], image_rotary_emb)
 
-        hidden_states = attn.inner_attention(query, key, value, is_causal=False)
+        output_dtype = torch.bfloat16 if query.dtype == torch.bfloat16 else torch.float16
+        hidden_states = attn.inner_attention(
+            query, key, value, is_causal=False, tensor_layout="HND", output_dtype=output_dtype,
+        )
 
         hidden_states = hidden_states.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)
 

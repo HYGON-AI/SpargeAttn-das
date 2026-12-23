@@ -73,10 +73,17 @@ class SpargeCogVideoXAttnProcessor:
             q_hnd = query.contiguous()  # [B, H, N, D]
             k_hnd = key.contiguous()
             v_hnd = value.contiguous()
+            output_dtype = torch.bfloat16 if query.dtype == torch.bfloat16 else torch.float16
             if self.mode == "cdfthreshd":
-                hidden_states = spas_sage2_attn_meansim_cuda(q_hnd, k_hnd, v_hnd, simthreshd1=-0.1, cdfthreshd=self.value)
+                hidden_states = spas_sage2_attn_meansim_cuda(
+                    q_hnd, k_hnd, v_hnd, simthreshd1=-0.1, cdfthreshd=self.value,
+                    tensor_layout="HND", output_dtype=output_dtype,
+                )
             else:
-                hidden_states = spas_sage2_attn_meansim_topk_cuda(q_hnd, k_hnd, v_hnd, topk=self.value)
+                hidden_states = spas_sage2_attn_meansim_topk_cuda(
+                    q_hnd, k_hnd, v_hnd, topk=self.value,
+                    tensor_layout="HND", output_dtype=output_dtype,
+                )
         else:
             hidden_states = F.scaled_dot_product_attention(
                 query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False

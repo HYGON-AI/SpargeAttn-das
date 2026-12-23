@@ -96,7 +96,10 @@ class HunyuanVideoAttnProcessor2_0:
         # hidden_states = F.scaled_dot_product_attention(
         #     query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
         # )
-        hidden_states = attn.inner_attention(query, key, value, is_causal=False)
+        output_dtype = torch.bfloat16 if query.dtype == torch.bfloat16 else torch.float16
+        hidden_states = attn.inner_attention(
+            query, key, value, is_causal=False, tensor_layout="HND", output_dtype=output_dtype,
+        )
         hidden_states = hidden_states.transpose(1, 2).flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
 

@@ -26,7 +26,7 @@ def per_block_int8(
     BLKQ: int =128, 
     BLKK: int =64, 
     sm_scale: Optional[float] = None, 
-    tensor_layout: str ="HND"
+    tensor_layout: str = "NHD"
 ):
     """
     Quantize the query tensor `q` and the key tensor `k` with per block quantization.
@@ -53,7 +53,7 @@ def per_block_int8(
 
     tensor_layout : str
         The tensor layout, either "HND" or "NHD".
-        Default: "HND".
+        Default: "NHD".
 
     Returns
     -------
@@ -106,7 +106,7 @@ def per_warp_int8(
     q: torch.Tensor, 
     k: torch.Tensor, 
     km: Optional[torch.Tensor] = None, 
-    tensor_layout: str ="HND"
+    tensor_layout: str = "NHD"
 ):
     """
     Quantize the query tensor `q` with per warp quantization and the key tensor `k` with per block quantization.
@@ -131,7 +131,7 @@ def per_warp_int8(
     
     tensor_layout : str
         The tensor layout, either "HND" or "NHD".
-        Default: "HND".
+        Default: "NHD".
 
     Returns
     -------

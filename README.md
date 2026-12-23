@@ -3,6 +3,8 @@
 ## Recommended API
 We highly recommend using the `spas_sage2_attn_meansim_topk_cuda` and `block_sparse_sage2_attn_cuda` APIs. They are plug-and-play and customizable:
 
+The five attention APIs default to `tensor_layout="NHD"` (`[batch, sequence, heads, head_dim]`) and `output_dtype=torch.bfloat16`. Pass `tensor_layout="HND"` for `[batch, heads, sequence, head_dim]` tensors and `output_dtype=torch.float16` for FP16 output.
+
 ### Plug-and-Play API
 ```python
 from spas_sage_attn import spas_sage2_attn_meansim_topk_cuda
@@ -17,7 +19,7 @@ You can adjust `topk` to balance between attention accuracy (higher `topk` is mo
 ```python
 from spas_sage_attn import block_sparse_sage2_attn_cuda
 
-attn_output = block_sparse_sage2_attn_cuda(q, k, v, mask_id=None):
+attn_output = block_sparse_sage2_attn_cuda(q, k, v, mask_id=block_mask)
 ```
 
 In this API, we **support computing attention in any block sparse mask per attention head**. Specifically, the per-head attention mask `mask_id` has shape `(batch_size, num_heads, ⌈seq_len / 128⌉, ⌈seq_len // 64⌉)` and consists of `0` and `1`. Currently, the block size is 128×64.
@@ -85,13 +87,15 @@ python setup.py install   # or pip install -e .
 
 ## Usage
 ### Plug-and-Play Usage
-Just replace `torch.nn.functional.scaled_dot_product_attention` API using `spas_sage2_attn_meansim_topk_cuda`:
+For existing HND FP16 calls to `torch.nn.functional.scaled_dot_product_attention`, pass the layout and output dtype explicitly:
 ```diff
+import torch
 from spas_sage_attn import spas_sage2_attn_meansim_topk_cuda
 
-- attn_output = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=False)  # is_causal can be True
-
-+ attn_output = spas_sage2_attn_meansim_topk_cuda(q, k, v, topk=0.5, is_causal=False) # is_causal can be True
+- attn_output = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=False)
++ attn_output = spas_sage2_attn_meansim_topk_cuda(
++     q, k, v, topk=0.5, is_causal=False, tensor_layout="HND", output_dtype=torch.float16,
++ )
 ```
 
 
@@ -103,13 +107,32 @@ attn_output = spas_sage2_attn_meansim_topk_cuda(q, k, v, topk=0.5, is_causal=Fal
 ```
 You can adjust `topk` to balance between attention accuracy (higher `topk` is more accurate) and sparsity (lower `topk` is more sparse). 
 
+### DTK build for gfx936, gfx938 and gfx92a
+
+The DTK build compiles all three architectures into one `_qattn` extension by default. Set `SPARGE_GFX_ARCHS=gfx938` for a single target, or set `PYTORCH_ROCM_ARCH` when `SPARGE_GFX_ARCHS` is unset. The architecture list accepts spaces, commas, or semicolons as separators. The build prefers DTK `aicc` when available.
+
+### Variable-length batches on gfx936, gfx938 and gfx92a
+
+On gfx936, gfx938 and gfx92a, use `spas_sage2_attn_meansim_topk_cuda` with `precision="int8"` (default), `"int8_bf16"`, or `"int4"`. On gfx938 and gfx92a only, `precision="int8_fp8"` uses INT8 Q/K and E4M3FN probabilities and V with FP32 accumulation. This mode requires head dimension 128, supports FP16/BF16 inputs and outputs, and uses per-head, per-channel V scales without centering. To select blocks by CDF, pass `topk=None` and set `cdfthreshd`. The other four attention entry points require NVIDIA CUDA.
+
+Concatenate tokens from each sequence along the first dimension. Pass packed Q of shape `(total_q, query_heads, head_dim)` and packed K/V of shape `(total_k, kv_heads, head_dim)`. Each `cu_seqlens` tensor is a contiguous `torch.int32` prefix sum of shape `(batch_size + 1,)`, starting at zero and ending at the corresponding total. Both prefix sums can be on CPU or on the Q/K/V device.
+
+```python
+attn_output = spas_sage2_attn_meansim_topk_cuda(
+    q, k, v, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+    precision="int8", topk=0.5,
+)
+```
+
+The output has the same packed shape and token order as Q and defaults to `torch.bfloat16`. The prefix sums define the packed layout. Sparsity, when requested, is the fraction of eligible blocks omitted across the batch. Empty KV sequences produce zero output for their Q tokens. INT8 supports different Q and KV lengths within a sequence. INT4 requires equal lengths when both are nonempty. Each KV sequence can contain up to 65536 tokens. On gfx936, gfx938 and gfx92a, `is_causal=True` aligns the last Q token with the last K token, as in FlashAttention. If Q is longer than KV, the leading query rows with no visible keys produce zero output.
+
 
 ## Customize your Block-Sparse Mask API
 
 ```python
 from spas_sage_attn import block_sparse_sage2_attn_cuda
 
-attn_output = block_sparse_sage2_attn_cuda(q, k, v, mask_id=None):
+attn_output = block_sparse_sage2_attn_cuda(q, k, v, mask_id=block_mask)
 ```
 
 In this API, we **support computing attention for any block-sparse mask per attention head**. Specifically, the per-head attention mask `mask_id` has shape `(batch_size, num_heads, ⌈seq_len / 128⌉, ⌈seq_len // 64⌉)` and consists of `0` and `1`. Currently, the block size is 128×64.

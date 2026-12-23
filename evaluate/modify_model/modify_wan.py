@@ -88,7 +88,9 @@ def flash_attention(
     q = q.unflatten(0, (b, lq))
     k = k.unflatten(0, (b, lq))
     v = v.unflatten(0, (b, lq))
-    x = inner_attention(q, k, v, scale=softmax_scale, is_causal=causal, tensor_layout="NHD")
+    x = inner_attention(
+        q, k, v, scale=softmax_scale, is_causal=causal, tensor_layout="NHD", output_dtype=q.dtype,
+    )
     return x.type(out_dtype)
 
 

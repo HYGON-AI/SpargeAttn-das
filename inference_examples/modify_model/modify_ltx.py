@@ -91,10 +91,17 @@ class SpargeLTXVideoAttnProcessor:
             q_hnd = query.permute(0, 2, 1, 3).contiguous()  # [B, H, N, D]
             k_hnd = key.permute(0, 2, 1, 3).contiguous()
             v_hnd = value.permute(0, 2, 1, 3).contiguous()
+            output_dtype = torch.bfloat16 if query.dtype == torch.bfloat16 else torch.float16
             if self.mode == "cdfthreshd":
-                out = spas_sage2_attn_meansim_cuda(q_hnd, k_hnd, v_hnd, simthreshd1=-0.1, cdfthreshd=self.value)
+                out = spas_sage2_attn_meansim_cuda(
+                    q_hnd, k_hnd, v_hnd, simthreshd1=-0.1, cdfthreshd=self.value,
+                    tensor_layout="HND", output_dtype=output_dtype,
+                )
             else:
-                out = spas_sage2_attn_meansim_topk_cuda(q_hnd, k_hnd, v_hnd, topk=self.value)
+                out = spas_sage2_attn_meansim_topk_cuda(
+                    q_hnd, k_hnd, v_hnd, topk=self.value,
+                    tensor_layout="HND", output_dtype=output_dtype,
+                )
             hidden_states = out.permute(0, 2, 1, 3).contiguous()
         else:
             hidden_states = dispatch_attention_fn(
