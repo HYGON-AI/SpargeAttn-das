@@ -12,7 +12,7 @@ reference 实现，对长序列采用头与 Q 块抽样（保留完整 KV 序列
 用法示例：
   python -m tests.test_spas_sage2_topk
   python tests/test_spas_sage2_topk.py --precisions int8 int8_bf16 --lengths 8192 16384 32768
-  python -m unittest tests/test_spas_sage2_topk.py
+  pytest tests/test_spas_sage2_topk.py -s -v
   
   运行全部精度（int4/int8/int8_bf16/int8_fp8）× 全部长度（8k~128k）
   python -m tests.test_spas_sage2_topk
@@ -24,8 +24,8 @@ reference 实现，对长序列采用头与 Q 块抽样（保留完整 KV 序列
   python -m tests.test_spas_sage2_topk --skip-correctness
   python -m tests.test_spas_sage2_topk --skip-perf
 
-  通过 unittest 运行
-  python -m unittest tests/test_spas_sage2_topk.py
+  通过 pytest 运行
+  pytest tests/test_spas_sage2_topk.py
 """
 
 
@@ -33,7 +33,7 @@ import argparse
 import math
 import statistics
 import sys
-import unittest
+import pytest
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -89,6 +89,41 @@ def _uses_int8_u8_schraudolph(length, head_dim):
 def _uses_int4_schraudolph(length, arch):
     """与 qk_int4_sv_uint8_cuda_gfx936.cu 中 gfx936 universal 派发条件保持一致。"""
     return arch == "gfx936" and length > 512
+
+
+def _uses_int8_fp8_online(q_len, kv_len, batch, heads, topk, causal, arch, units):
+    """与 qk_int8_sv_fp8_cuda_gfx938.cu 中 gfx938 use_online 派发条件保持一致。"""
+    if arch != "gfx938" or units <= 0:
+        return False
+    q_blocks = (q_len + QUERY_BLOCK - 1) // QUERY_BLOCK
+    kv_blocks = (kv_len + KEY_BLOCK - 1) // KEY_BLOCK
+    tiles = batch * heads * q_blocks
+    active_tiles = batch * heads * (((kv_len + QUERY_BLOCK - 1) // QUERY_BLOCK) + 1) if (causal and q_len > kv_len) else tiles
+    expected = int(kv_blocks * (1.0 if topk is None else topk))
+    streaming_math = q_len < 256 or kv_len < 256
+    split_eligible = (
+        kv_blocks >= 64
+        and expected >= 24
+        and expected >= 2 * tiles
+        and (tiles * 3 <= units * 2 or (tiles < units * 2 and expected >= 3 * tiles))
+    )
+    amortized = expected >= 16 and active_tiles * expected >= units * 40
+    waves = batch * heads * ((q_len + 15) // 16)
+    wave_limit = 4 if (causal or kv_blocks >= 64 or q_len <= 64) else 2
+    if split_eligible:
+        return active_tiles * expected >= units * 80
+    use_wave = kv_blocks >= 32 and waves <= units * wave_limit
+    use_half = (not use_wave) and (
+        (tiles * 2 <= units and kv_blocks >= 32)
+        or (tiles <= units and kv_blocks >= 8 and not streaming_math)
+    )
+    if use_wave:
+        return (not streaming_math or kv_blocks >= 64) and expected >= 24
+    if use_half:
+        return (not streaming_math or kv_blocks >= 64) and expected >= 24 and (
+            (tiles * 2 <= units and kv_blocks >= 32) or amortized
+        )
+    return (not streaming_math) and amortized
 
 
 def _cosine_similarity(result, reference):
@@ -327,13 +362,19 @@ def verify_correctness(
     elif precision == "int8" and _uses_int8_u8_schraudolph(q.size(2), q.size(-1)):
         assert quant_l2 < 0.035, f"{label}: relative L2 {quant_l2:.3%} exceeds 3.5%"
         assert cos_sim > 0.995, f"{label}: cosine similarity {cos_sim:.5f} below 0.995"
+    elif precision == "int8_fp8" and _uses_int8_fp8_online(
+        q.size(2), k.size(2), q.size(0), q.size(1), topk, causal, arch,
+        torch.cuda.get_device_properties(q.device.index).multi_processor_count,
+    ):
+        assert quant_l2 < 0.055, f"{label}: relative L2 {quant_l2:.3%} exceeds 5.5%"
+        assert cos_sim > 0.995, f"{label}: cosine similarity {cos_sim:.5f} below 0.995"
     else:
         atol = 0.008 if (precision == "int8" and q.size(-1) == 128 and output_dtype == torch.bfloat16) else 0.004
         quant_l2 = assert_quantized_close(label, actual_slice, ref_slice, atol=atol)
 
     fp32_l2 = relative_l2(actual_slice, fp32_slice)
     max_abs = (actual_slice.float() - ref_slice.float()).abs().max().item()
-    if precision in ("int8", "int8_bf16") and pvthreshd >= 50.0:
+    if precision in ("int8", "int8_bf16", "int8_fp8") and pvthreshd >= 50.0:
         assert fp32_l2 < 0.055, f"{label}: FP32 relative L2 {fp32_l2:.3%} exceeds 5.5%"
     return {
         "quant_l2": quant_l2,
@@ -495,31 +536,39 @@ def format_results_table(records):
     return "\n".join(lines)
 
 
-@unittest.skipUnless(dtk_attention_devices(), "requires gfx936/gfx938/gfx92a and a DTK PyTorch build")
-class SpasSage2TopkPrecisionPerfTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.device = dtk_attention_devices()[0]
-        cls.arch = _get_arch(cls.device)
-        torch.set_num_threads(2)
+@pytest.fixture(scope="module")
+def dtk_device():
+    devices = dtk_attention_devices()
+    if not devices:
+        pytest.skip("requires gfx936/gfx938/gfx92a and a DTK PyTorch build")
+    device = devices[0]
+    torch.set_num_threads(2)
+    return device, _get_arch(device)
 
-    def test_precisions_and_long_seqlens(self):
-        records = []
-        for precision in DEFAULT_PRECISIONS:
-            for length in DEFAULT_LENGTHS:
-                with self.subTest(precision=precision, seqlen=length):
-                    reason = _skip_reason(precision, length, self.arch)
-                    if reason:
-                        records.append({
-                            "precision": precision, "seqlen": length, "status": "SKIP", "reason": reason,
-                            "quant_l2": None, "fp32_l2": None, "cos_sim": None, "max_abs": None, "sparsity": None,
-                            "p50_ms": None, "p95_ms": None, "avg_ms": None, "tflops_p50": None, "tflops_p95": None,
-                        })
-                        self.skipTest(reason)
-                    rec = run_case(self.device, precision, length)
-                    records.append(rec)
-                    self.assertEqual(rec["status"], "PASS", rec["reason"])
+
+@pytest.fixture(scope="module")
+def result_records():
+    records = []
+    yield records
+    if records:
         print("\n" + format_results_table(records), flush=True)
+
+
+@pytest.mark.parametrize("precision", DEFAULT_PRECISIONS)
+@pytest.mark.parametrize("length", DEFAULT_LENGTHS)
+def test_precisions_and_long_seqlens(precision, length, dtk_device, result_records):
+    device, arch = dtk_device
+    reason = _skip_reason(precision, length, arch)
+    if reason:
+        result_records.append({
+            "precision": precision, "seqlen": length, "status": "SKIP", "reason": reason,
+            "quant_l2": None, "fp32_l2": None, "cos_sim": None, "max_abs": None, "sparsity": None,
+            "p50_ms": None, "p95_ms": None, "avg_ms": None, "tflops_p50": None, "tflops_p95": None,
+        })
+        pytest.skip(reason)
+    rec = run_case(device, precision, length)
+    result_records.append(rec)
+    assert rec["status"] == "PASS", rec["reason"]
 
 
 def parse_args():
