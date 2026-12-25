@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+name: pr-test
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spas-sage-attn-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+
+jobs:
+  build:
+    name: 构建 (DTK ${{ matrix.dtk_version }}, torch ${{ matrix.torch_version }})
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ready hcu') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ready hcu')
+    runs-on: hygon-build
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk_version: "26.04"
+            pip_index_suffix: nightly/dtk2604/+simple/
+            torch_version: "2.11.0"
+            image: 26.04-rockylinux8.6-py3.10
+            gfx_archs: "gfx936 gfx938"
+          - dtk_version: "26.10"
+            pip_index_suffix: nightly/dtk2610/+simple/
+            torch_version: "2.11.0"
+            image: 26.10-rockylinux8.6-py3.12
+          - dtk_version: "26.10"
+            pip_index_suffix: nightly/dtk2610/+simple/
+            torch_version: "2.13.0"
+            image: 26.10-rockylinux8.6-py3.12
+    env:
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      SPARGE_GFX_ARCHS: ${{ matrix.gfx_archs }}
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 配置内部 pip 源
+        shell: bash
+        run: |
+          {
+            echo "PIP_INDEX_URL=${PYPI_URL}/${{ matrix.pip_index_suffix }}"
+            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 安装 AICC
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget --tries=3 --timeout=120 \
+            "${RESOURCE_SERVER_URL%/}/ai_cc/Nightly/hcu_llvm_installer.sh"
+          aicc_major=2.0.0
+          if [[ "${DTK_VERSION}" == "26.04" ]]; then
+            aicc_major=1.0.0
+          fi
+          bash hcu_llvm_installer.sh --major "${aicc_major}" --dtk-dir /opt/dtk
+
+      - name: 安装构建依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "torch==${TORCH_VERSION}"
+          python -m pip install --no-cache-dir \
+            --index-url "${PYPI_URL%/}/open/pypi/+simple/" \
+            --trusted-host "${PYPI_URL#*://}" \
+            setuptools==79.0.1 packaging wheel build auditwheel patchelf einops
+
+      - name: 构建 wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/dtk/env.sh
+          bash scripts/build_hcu_wheel.sh --output-dir dist-manylinux
+
+      - name: 上传 wheel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: spas-sage-attn-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: dist-manylinux/*.whl
+          if-no-files-found: error
+
+  test:
+    name: 测试 (DTK ${{ matrix.dtk_version }}, torch ${{ matrix.torch_version }})
+    needs: build
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ready hcu') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ready hcu')
+    runs-on: hygon-bw1100-1card
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk_version: "26.04"
+            pip_index_suffix: nightly/dtk2604/+simple/
+            torch_version: "2.11.0"
+            image: 26.04-rockylinux8.6-py3.10
+            gfx_archs: "gfx936 gfx938"
+          - dtk_version: "26.10"
+            pip_index_suffix: nightly/dtk2610/+simple/
+            torch_version: "2.11.0"
+            image: 26.10-rockylinux8.6-py3.12
+          - dtk_version: "26.10"
+            pip_index_suffix: nightly/dtk2610/+simple/
+            torch_version: "2.13.0"
+            image: 26.10-rockylinux8.6-py3.12
+    env:
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      SPARGE_GFX_ARCHS: ${{ matrix.gfx_archs }}
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
+    steps:
+      - name: 检出测试代码
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            tests
+            tools
+
+      - name: 配置内部 pip 源
+        shell: bash
+        run: |
+          {
+            echo "PIP_INDEX_URL=${PYPI_URL}/${{ matrix.pip_index_suffix }}"
+            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 安装测试依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir "torch==${TORCH_VERSION}"
+          python -m pip install --no-cache-dir \
+            --index-url "${PYPI_URL%/}/open/pypi/+simple/" \
+            --trusted-host "${PYPI_URL#*://}" \
+            setuptools==79.0.1 packaging wheel build patchelf einops pytest numpy
+
+      - name: 下载 wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: spas-sage-attn-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: dist
+
+      - name: 安装 wheel
+        shell: bash
+        run: python -m pip install --no-deps --force-reinstall dist/*.whl
+
+      - name: 运行仓库测试
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/dtk/env.sh
+          python -m pytest tests/test_spas_sage2_topk.py -v -p no:cacheprovider \
+            --tb=short -o junit_family=xunit1 \
+            --junitxml="junit-dtk${DTK_VERSION}-${TORCH_VERSION}.xml"
+
+      - name: 上传测试报告
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: junit-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: junit-*.xml
+          if-no-files-found: warn
+
+  report:
+    name: 发布测试报告
+    needs: [build, test]
+    if: >-
+      always() &&
+      (needs.test.result == 'success' || needs.test.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载测试报告
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: junit-*
+          merge-multiple: true
+          path: reports
+
+      - name: 发布测试报告到 PR
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: HCU 测试结果
+          check_name: HCU 测试结果

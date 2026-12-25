@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: release-pypi
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+
+jobs:
+  release:
+    name: 发布 (DTK ${{ matrix.dtk_version }}, torch ${{ matrix.torch_version }})
+    runs-on: hygon-build
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk_version: "26.04"
+            torch_version: "2.11.0"
+            image: 26.04-rockylinux8.6-py3.10
+            pip_index_suffix: nightly/dtk2604/+simple/
+            gfx_archs: "gfx936 gfx938"
+          - dtk_version: "26.10"
+            torch_version: "2.11.0"
+            image: 26.10-rockylinux8.6-py3.12
+            pip_index_suffix: nightly/dtk2610/+simple/
+          - dtk_version: "26.10"
+            torch_version: "2.13.0"
+            image: 26.10-rockylinux8.6-py3.12
+            pip_index_suffix: nightly/dtk2610/+simple/
+    env:
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      SPARGE_GFX_ARCHS: ${{ matrix.gfx_archs }}
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: 配置 pip 源
+        shell: bash
+        run: |
+          {
+            echo "PIP_INDEX_URL=${PYPI_URL}/${{ matrix.pip_index_suffix }}"
+            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 安装 AICC 和构建依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget --tries=3 --timeout=120 \
+            "${RESOURCE_SERVER_URL%/}/ai_cc/Nightly/hcu_llvm_installer.sh"
+          aicc_major=2.0.0
+          if [[ "${DTK_VERSION}" == "26.04" ]]; then aicc_major=1.0.0; fi
+          bash hcu_llvm_installer.sh --major "${aicc_major}" --dtk-dir /opt/dtk
+          python -m pip install --no-cache-dir "torch==${TORCH_VERSION}"
+          python -m pip install --no-cache-dir \
+            --index-url "${PYPI_URL%/}/open/pypi/+simple/" \
+            --trusted-host "${PYPI_URL#*://}" \
+            setuptools==79.0.1 packaging wheel build auditwheel patchelf einops
+
+      - name: 构建并上传 wheel
+        shell: bash
+        env:
+          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        run: |
+          set -euo pipefail
+          source /opt/dtk/env.sh
+          bash scripts/build_hcu_wheel.sh --output-dir dist-manylinux
+          python -m pip install --no-cache-dir ciupload
+          dtk_version="${DTK_VERSION//./}"
+          CIUpload REPAIR \
+            --dtk_version "${dtk_version}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "${GITHUB_SHA}" \
+            --outputdir output \
+            -f dist-manylinux/*.whl
+          CIUpload NIGHTLY \
+            --password "${PYPI_PASSWORD}" \
+            --dtk_version "${dtk_version}" \
+            -f output/*.whl \
+            --record
