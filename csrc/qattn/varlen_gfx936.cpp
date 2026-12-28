@@ -123,10 +123,6 @@ std::tuple<at::Tensor, double> spas_sage2_meansim_varlen_gfx936(
   }
 
   const auto options = query.options().dtype(output_fp16 ? at::kHalf : at::kBFloat16);
-  constexpr decltype(&spas_sage2_int8_meansim_gfx936) modes[] = {
-      spas_sage2_int8_meansim_gfx936, spas_sage2_int4_meansim_gfx936,
-      spas_sage2_int8_bf16_meansim_gfx936, spas_sage2_int8_fp8_meansim_gfx938};
-  const auto attention = modes[precision_mode];
   const bool write_packed = use_int4 || use_fp8;
   at::Tensor packed;
   if (write_packed) packed = at::empty(query.sizes(), options);
@@ -236,7 +232,8 @@ std::tuple<at::Tensor, double> spas_sage2_meansim_varlen_gfx936(
                   attention_sink, true, output_fp16, softmax_scale, extra...);
       };
       const auto run_group = [&]() {
-        if (!write_packed) return run(attention);
+        if (precision_mode == 0) return run(spas_sage2_int8_meansim_gfx936, std::nullopt, std::nullopt);
+        if (precision_mode == 2) return run(spas_sage2_int8_bf16_meansim_gfx936);
         auto dst = packed.narrow(0, q_offsets[begin], group_size * q_length).view_as(q);
         if (use_fp8) return run(spas_sage2_int8_fp8_meansim_gfx938_out, dst, nullptr);
         return run(spas_sage2_int4_meansim_gfx936_out, dst);

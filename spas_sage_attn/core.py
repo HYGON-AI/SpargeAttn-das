@@ -227,8 +227,27 @@ def _spas_sage2_meansim_varlen_gfx936(
     return (output, sparsity) if return_sparsity else output
 
 
+def _restore_lse(lse, q, key_sum, kv_length, scale):
+    # Subtracting mean(K) shifts each row by -scale * Q @ mean(K).
+    # Match the rounding of the K preprocessor and bound the FP32 workspace.
+    means = (key_sum * (1.0 / kv_length)).to(q.dtype).float()
+    group = q.size(2) // means.size(1)
+    chunk_size = 8192
+    for b in range(q.size(0)):
+        for start in range(0, q.size(1), chunk_size):
+            rows = q[b, start:start + chunk_size].float()
+            block = lse[b, start:start + chunk_size]
+            for h, mean in enumerate(means[b]):
+                heads = slice(h * group, (h + 1) * group)
+                scores = rows[:, heads].reshape(-1, q.size(-1))
+                if group == q.size(2):
+                    block.view(-1).addmv_(scores, mean, alpha=scale)
+                else:
+                    block[:, heads].add_(torch.mv(scores, mean).view(-1, group), alpha=scale)
+
+
 @torch.compiler.disable
-def spas_sage2_attn_meansim_topk_cuda(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, smooth_k=True, simthreshd1=-0.1, cdfthreshd=None, topk=0.5, pvthreshd=50, attention_sink=False, tensor_layout="NHD", output_dtype=torch.bfloat16, return_sparsity=False, *, precision="int8", cu_seqlens_q=None, cu_seqlens_k=None):
+def spas_sage2_attn_meansim_topk_cuda(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, smooth_k=True, simthreshd1=-0.1, cdfthreshd=None, topk=0.5, pvthreshd=50, attention_sink=False, tensor_layout="NHD", output_dtype=torch.bfloat16, return_sparsity=False, *, precision="int8", cu_seqlens_q=None, cu_seqlens_k=None, return_lse=False):
     """计算块稀疏注意力，默认使用 NHD [B, L, H, D] 输入并输出 torch.bfloat16。
 
     precision 默认为 "int8"，gfx936/gfx938/gfx92a 还支持 "int4" 和 "int8_bf16"。
@@ -238,7 +257,12 @@ def spas_sage2_attn_meansim_topk_cuda(q, k, v, attn_mask=None, dropout_p=0.0, is
     packed [tokens, heads, head_dim]，输出与 packed Q 形状相同。
     tensor_layout 仅用于定长输入，output_dtype 也用于 packed 输出。
     每条序列独立选块，gfx936/gfx938/gfx92a 因果掩码对齐 Q 和 KV 的末尾。
+    return_lse=True 时返回 (output, lse)，lse 为所选块的自然对数域 FP32 LSE [B, Hq, Lq]。
+    启用 smooth_k 时会校正 K 中心化引起的偏移。不能与 packed 输入或 return_sparsity 同时使用。
+    目前支持 gfx936 定长非因果 INT8、BF16 NHD 输入和 D=128，KV 长度至少 2048。
     """
+    if return_lse and (cu_seqlens_q is not None or cu_seqlens_k is not None or return_sparsity):
+        raise ValueError("return_lse does not support packed input or return_sparsity")
     if cu_seqlens_q is not None or cu_seqlens_k is not None:
         return _spas_sage2_meansim_varlen_gfx936(
             q, k, v, cu_seqlens_q, cu_seqlens_k, is_causal=is_causal, scale=scale, smooth_k=smooth_k,
@@ -262,6 +286,10 @@ def spas_sage2_attn_meansim_topk_cuda(q, k, v, attn_mask=None, dropout_p=0.0, is
         raise NotImplementedError(f"SpargeAttn on HIP currently supports gfx936/gfx938/gfx92a, got {arch}")
     headdim = q.size(-1)
     _check_dtk_precision(precision, arch, headdim)
+    if return_lse and (arch != "gfx936" or precision != "int8" or not is_nhd or is_causal
+                       or headdim != 128 or k.size(1) < 2048
+                       or any(x.dtype != torch.bfloat16 for x in (q, k, v))):
+        raise NotImplementedError("return_lse requires gfx936 noncausal INT8 with BF16 NHD, D=128, KV length >= 2048")
     if scale is None:
         scale = 1.0 / (headdim ** 0.5)
     if arch in DTK_ATTENTION_ARCHS:
@@ -293,9 +321,20 @@ def spas_sage2_attn_meansim_topk_cuda(q, k, v, attn_mask=None, dropout_p=0.0, is
 
         args = _gfx936_meansim_args(q, query_heads, simthreshd1, cdfthreshd, topk, pvthreshd)
         q, k, v = _aligned_dtk_inputs(q, k, v)
+        extra = ()
+        if return_lse:
+            lse = torch.full(q.shape[:-1], -torch.inf, device=q.device, dtype=torch.float32)
+            key_sum = None
+            if smooth_k:
+                key_sum = torch.empty((k.size(0), kv_heads, headdim), device=k.device, dtype=torch.float32)
+            extra = (lse, key_sum)
         output, valid_block_num = attention(
-            q, k, v, *args, is_causal, smooth_k, attention_sink, is_nhd, output_dtype == torch.float16, scale,
+            q, k, v, *args, is_causal, smooth_k, attention_sink, is_nhd, output_dtype == torch.float16, scale, *extra,
         )
+        if return_lse:
+            if smooth_k:
+                _restore_lse(lse, q, key_sum, k_seqlen, scale)
+            return output, lse.transpose(1, 2)
         if not return_sparsity:
             return output
         return output, _gfx936_meansim_sparsity(valid_block_num, q_seqlen, k_seqlen, is_causal)
