@@ -151,7 +151,9 @@ void launch_fused_attention(
     const float* packed_vscale, const float* bounds, const float* query_norms,
     uint8_t* use_bounded, bool dense_lut, int attention_blocks,
     const at::TensorOptions& byte_opts, hipStream_t stream,
-    bool mid_pairs = false) {
+    bool mid_pairs = false,
+    const int32_t* chunk_entry = nullptr, const int32_t* chunk_prev = nullptr,
+    int num_kv_chunks = 0) {
   const dim3 attn_grid(static_cast<unsigned>(attention_blocks));
   // 长序列允许单个 wave 复用 K/V 统计量。保留足够的独立 wave，并覆盖因果与非因果。
   constexpr int group = 4;
@@ -199,9 +201,61 @@ void launch_fused_attention(
                            attn_grid, dim3(kThreads), 0, stream,
                            params, packed_key, packed_value, packed_vscale, use_bounded);
       } else {
-        hipLaunchKernelGGL((i8::attention_smooth_v_u8_universal<HeadDim, false, false>),
-                           attn_grid, dim3(kThreads), 0, stream,
-                           params, packed_key, packed_value, packed_vscale, use_bounded);
+        bool launched_chunked = false;
+        if constexpr (HeadDim == 128 && !IsCausal) {
+          if (chunk_entry != nullptr && num_kv_chunks >= 2) {
+            const int total_heads = params.batch_size * params.query_heads;
+            const int64_t acc_per_head = align256(int64_t{params.query_blocks} * kQueryBlock * HeadDim * sizeof(float));
+            const int64_t meta_per_head = align256(int64_t{params.query_blocks} * kQueryBlock * 2 * sizeof(float));
+            const int64_t bytes_per_head = acc_per_head + meta_per_head;
+            int heads_per_pass = std::max(1, std::min(total_heads,
+                static_cast<int>((3LL << 30) / std::max<int64_t>(1, bytes_per_head))));
+            at::Tensor chunk_ws;
+            while (heads_per_pass >= 1) {
+              try {
+                chunk_ws = at::empty({bytes_per_head * heads_per_pass}, byte_opts);
+                break;
+              } catch (const c10::OutOfMemoryError&) {
+                if (heads_per_pass == 1) break;
+                heads_per_pass = std::max(1, heads_per_pass / 2);
+              }
+            }
+            if (chunk_ws.defined()) {
+              auto* partial_acc = reinterpret_cast<float*>(chunk_ws.data_ptr<uint8_t>());
+              auto* partial_meta = reinterpret_cast<float*>(chunk_ws.data_ptr<uint8_t>() + acc_per_head * heads_per_pass);
+              for (int h0 = 0; h0 < total_heads; h0 += heads_per_pass) {
+                const int h_cnt = std::min(heads_per_pass, total_heads - h0);
+                const dim3 pass_grid(static_cast<unsigned>(h_cnt * params.query_blocks));
+                hipLaunchKernelGGL((i8::attention_smooth_v_u8_universal<HeadDim, false, false, false, 1>),
+                                   pass_grid, dim3(kThreads), 0, stream,
+                                   params, packed_key, packed_value, packed_vscale, use_bounded,
+                                   partial_acc, partial_meta, chunk_entry, chunk_prev,
+                                   0, num_kv_chunks, h0);
+                check_launch("attention_smooth_v_u8_universal_chunk_first");
+                for (int c = 1; c < num_kv_chunks - 1; ++c) {
+                  hipLaunchKernelGGL((i8::attention_smooth_v_u8_universal<HeadDim, false, false, false, 2>),
+                                     pass_grid, dim3(kThreads), 0, stream,
+                                     params, packed_key, packed_value, packed_vscale, use_bounded,
+                                     partial_acc, partial_meta, chunk_entry, chunk_prev,
+                                     c, num_kv_chunks, h0);
+                  check_launch("attention_smooth_v_u8_universal_chunk_mid");
+                }
+                hipLaunchKernelGGL((i8::attention_smooth_v_u8_universal<HeadDim, false, false, false, 3>),
+                                   pass_grid, dim3(kThreads), 0, stream,
+                                   params, packed_key, packed_value, packed_vscale, use_bounded,
+                                   partial_acc, partial_meta, chunk_entry, chunk_prev,
+                                   num_kv_chunks - 1, num_kv_chunks, h0);
+                check_launch("attention_smooth_v_u8_universal_chunk_last");
+              }
+              launched_chunked = true;
+            }
+          }
+        }
+        if (!launched_chunked) {
+          hipLaunchKernelGGL((i8::attention_smooth_v_u8_universal<HeadDim, false, false>),
+                             attn_grid, dim3(kThreads), 0, stream,
+                             params, packed_key, packed_value, packed_vscale, use_bounded);
+        }
       }
       check_launch("attention_packed_bounded");
       hipLaunchKernelGGL((i8::attention_smooth_v_u8_pvskip<HeadDim, IsCausal>),
@@ -727,11 +781,26 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
     check_aligned_tensor(*key_sum, "key_sum", device, at::kFloat, {batch_size, kv_heads, head_dim});
   }
   const bool fuse_pool_matmul = kv_blocks <= 64 || keep_all;
+  const bool use_kv_chunk = (head_dim == 128) && !is_causal && !dense_lut && value_is_u8
+      && (kv_blocks > 1024) && (attention_blocks > 80) && (query_blocks >= 128);
+  int num_kv_chunks = 0;
+  int kv_chunk_blocks = 0;
+  if (use_kv_chunk) {
+    // 约 6 MB KV/head，确保工作集稳定驻留 gfx936 的 8 MB L2 cache 内并兼顾归并开销。
+    constexpr int kTargetChunkBlocks = 384;
+    num_kv_chunks = (kv_blocks + kTargetChunkBlocks - 1) / kTargetChunkBlocks;
+    kv_chunk_blocks = (kv_blocks + num_kv_chunks - 1) / num_kv_chunks;
+  }
+  const int64_t sz_chunk_entry = (use_kv_chunk && num_kv_chunks >= 2)
+      ? align256(int64_t{attention_blocks} * (num_kv_chunks + 1) * 4) : 0;
+  const int64_t sz_chunk_prev = (use_kv_chunk && num_kv_chunks >= 2)
+      ? align256(int64_t{attention_blocks} * num_kv_chunks * 4) : 0;
   const int64_t sz_pool_q = fuse_pool_matmul ? align256(int64_t{attention_blocks} * head_dim * 2) : 0;
   const int64_t sz_pool_k = fuse_pool_matmul ? align256(panels * head_dim * 2) : 0;
   const int64_t total_ws = sz_kmean + sz_sim_q + sz_sim_k + sz_q_int8 + sz_q_scale + sz_q_norms
       + sz_k_panels + sz_k_scale + sz_v_panels + sz_v_scale + sz_v_mean + sz_v_stats * 3
-      + sz_bounds + sz_any_fallback + sz_use_bounded + sz_lut + sz_pool_q + sz_pool_k;
+      + sz_bounds + sz_any_fallback + sz_use_bounded + sz_lut + sz_chunk_entry + sz_chunk_prev
+      + sz_pool_q + sz_pool_k;
 
   auto ws = at::empty({total_ws}, query.options().dtype(at::kByte));
   uint8_t* wp = ws.data_ptr<uint8_t>();
@@ -755,6 +824,8 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
   int32_t* any_fallback_ptr = smooth_v ? reinterpret_cast<int32_t*>(wp) : nullptr; wp += sz_any_fallback;
   uint8_t* use_bounded_ptr = wp; wp += sz_use_bounded;
   int32_t* lut_ptr = reinterpret_cast<int32_t*>(wp); wp += sz_lut;
+  int32_t* chunk_entry_ptr = sz_chunk_entry ? reinterpret_cast<int32_t*>(wp) : nullptr; wp += sz_chunk_entry;
+  int32_t* chunk_prev_ptr = sz_chunk_prev ? reinterpret_cast<int32_t*>(wp) : nullptr; wp += sz_chunk_prev;
   uint16_t* pool_q_ws = fuse_pool_matmul ? reinterpret_cast<uint16_t*>(wp) : nullptr; wp += sz_pool_q;
   uint16_t* pool_k_ws = fuse_pool_matmul ? reinterpret_cast<uint16_t*>(wp) : nullptr;
 
@@ -896,7 +967,11 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
       is_causal,
       attention_sink,
       attention_blocks,
-      stream);
+      stream,
+      chunk_entry_ptr,
+      chunk_prev_ptr,
+      kv_chunk_blocks,
+      num_kv_chunks);
   scores.reset();
   pool_q.reset();
   pool_k.reset();
@@ -966,7 +1041,8 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
           && query_length % 128 == 0;
       launch_fused_attention<128, false, true>(
           attn_params, packed_k, packed_v, v_scale_ptr, bounds_ptr, q_norms_ptr,
-          use_bounded_ptr, dense_lut, attention_blocks, byte_opts, stream, mid_pairs);
+          use_bounded_ptr, dense_lut, attention_blocks, byte_opts, stream, mid_pairs,
+          chunk_entry_ptr, chunk_prev_ptr, num_kv_chunks);
     }
   }
 

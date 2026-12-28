@@ -78,6 +78,10 @@ struct SelectLutParams {
   bool is_causal;
   bool attention_sink;
   bool direct_mask = false;  // 内部 INT4 长序列只传递选块位图
+  int32_t* chunk_entry = nullptr;  // [attention_blocks, num_kv_chunks + 1]
+  int32_t* chunk_prev = nullptr;   // [attention_blocks, num_kv_chunks]
+  int kv_chunk_blocks = 0;
+  int num_kv_chunks = 0;
 };
 
 #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
@@ -1758,7 +1762,13 @@ __global__ __launch_bounds__(Threads) void fused_select_and_build_lut(SelectLutP
   const bool q_sim_high = params.sim_q[cta] > sim_thresh;
   const int causal_limit = selectable_kv_blocks(params, qb);
   if (causal_limit == 0) {
-    if (tid == 0) params.valid_block_count[cta] = 0;
+    if (tid == 0) {
+      params.valid_block_count[cta] = 0;
+      if (params.chunk_entry) {
+        int32_t* ce_row = params.chunk_entry + int64_t{cta} * (params.num_kv_chunks + 1);
+        for (int c = 0; c <= params.num_kv_chunks; ++c) ce_row[c] = 0;
+      }
+    }
     return;
   }
 
@@ -2016,14 +2026,40 @@ __global__ __launch_bounds__(Threads) void fused_select_and_build_lut(SelectLutP
     if (my_sel[e]) {
       const uint64_t earlier = mask & lower_lanes;
       const int prev = earlier ? (wave_k_base + e * kWaveSize + 63 - __clzll(earlier)) : last;
-      lut_row[out_pos + __popcll(earlier)] = k - prev;
+      const int idx = out_pos + __popcll(earlier);
+      lut_row[idx] = k - prev;
+      if (params.chunk_entry) {
+        const int c_cur = k / params.kv_chunk_blocks;
+        const int c_prev = (idx == 0) ? -1 : (prev / params.kv_chunk_blocks);
+        int32_t* ce_row = params.chunk_entry + int64_t{cta} * (params.num_kv_chunks + 1);
+        int32_t* cp_row = params.chunk_prev + int64_t{cta} * params.num_kv_chunks;
+        for (int c = c_prev + 1; c <= c_cur; ++c) {
+          ce_row[c] = idx;
+          cp_row[c] = prev;
+        }
+      }
     }
     if (mask) last = wave_k_base + e * kWaveSize + 63 - __clzll(mask);
     out_pos += __popcll(mask);
   }
   if (tid == 0) {
-    params.valid_block_count[cta] =
+    const int total_valid =
         (s_red_i[0][0] + s_red_i[0][1]) + (s_red_i[0][2] + s_red_i[0][3]);
+    params.valid_block_count[cta] = total_valid;
+    if (params.chunk_entry) {
+      int last_k = -1;
+      for (int pw = 0; pw < 4; ++pw) {
+        if (s_wave_aux[pw] >= 0) last_k = s_wave_aux[pw];
+      }
+      int32_t* ce_row = params.chunk_entry + int64_t{cta} * (params.num_kv_chunks + 1);
+      int32_t* cp_row = params.chunk_prev + int64_t{cta} * params.num_kv_chunks;
+      const int c_start = (last_k >= 0) ? (last_k / params.kv_chunk_blocks + 1) : 0;
+      const int fill_prev = (last_k >= 0) ? last_k : 0;
+      for (int c = c_start; c <= params.num_kv_chunks; ++c) {
+        ce_row[c] = total_valid;
+        if (c < params.num_kv_chunks) cp_row[c] = fill_prev;
+      }
+    }
   }
 #endif
 }
@@ -2158,7 +2194,13 @@ __global__ __launch_bounds__(256) void fused_select_and_build_lut_large(SelectLu
   const bool q_sim_high = params.sim_q[cta] > sim_thresh;
   const int causal_limit = selectable_kv_blocks(params, qb);
   if (causal_limit == 0) {
-    if (tid == 0) params.valid_block_count[cta] = 0;
+    if (tid == 0) {
+      params.valid_block_count[cta] = 0;
+      if (params.chunk_entry) {
+        int32_t* ce_row = params.chunk_entry + int64_t{cta} * (params.num_kv_chunks + 1);
+        for (int c = 0; c <= params.num_kv_chunks; ++c) ce_row[c] = 0;
+      }
+    }
     return;
   }
 
@@ -2301,14 +2343,36 @@ __global__ __launch_bounds__(256) void fused_select_and_build_lut_large(SelectLu
       if (tid < chunk_sel_total) {
         const int cur_k = smem.pack.compact[tid];
         const int prev = (tid == 0) ? prev_k : smem.pack.compact[tid - 1];
-        lut_row[out_offset + tid] = cur_k - prev;
+        const int idx = out_offset + tid;
+        lut_row[idx] = cur_k - prev;
+        if (params.chunk_entry) {
+          const int c_cur = cur_k / params.kv_chunk_blocks;
+          const int c_prev = (idx == 0) ? -1 : (prev / params.kv_chunk_blocks);
+          int32_t* ce_row = params.chunk_entry + int64_t{cta} * (params.num_kv_chunks + 1);
+          int32_t* cp_row = params.chunk_prev + int64_t{cta} * params.num_kv_chunks;
+          for (int c = c_prev + 1; c <= c_cur; ++c) {
+            ce_row[c] = idx;
+            cp_row[c] = prev;
+          }
+        }
       }
       prev_k = smem.pack.compact[chunk_sel_total - 1];
       out_offset += chunk_sel_total;
     }
     __syncthreads();
   }
-  if (tid == 0) params.valid_block_count[cta] = out_offset;
+  if (tid == 0) {
+    params.valid_block_count[cta] = out_offset;
+    if (params.chunk_entry) {
+      int32_t* ce_row = params.chunk_entry + int64_t{cta} * (params.num_kv_chunks + 1);
+      int32_t* cp_row = params.chunk_prev + int64_t{cta} * params.num_kv_chunks;
+      const int c_start = (out_offset > 0) ? (prev_k / params.kv_chunk_blocks + 1) : 0;
+      for (int c = c_start; c <= params.num_kv_chunks; ++c) {
+        ce_row[c] = out_offset;
+        if (c < params.num_kv_chunks) cp_row[c] = prev_k;
+      }
+    }
+  }
 #endif
 }
 

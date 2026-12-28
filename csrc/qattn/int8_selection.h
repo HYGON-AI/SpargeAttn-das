@@ -20,7 +20,9 @@ void dispatch_sparge_select_lut_gfx936(
     int query_heads, int kv_heads, int query_blocks, int kv_blocks,
     int query_length, int kv_length, int head_dim,
     float inv_sqrt_d, bool is_causal, bool attention_sink,
-    int attention_blocks, hipStream_t stream);
+    int attention_blocks, hipStream_t stream,
+    int32_t* chunk_entry = nullptr, int32_t* chunk_prev = nullptr,
+    int kv_chunk_blocks = 0, int num_kv_chunks = 0);
 
 namespace spargeattn {
 
