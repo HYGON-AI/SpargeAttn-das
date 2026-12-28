@@ -614,7 +614,9 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
     const std::optional<at::Tensor>& topk_tensor, double topk_scalar,
     const std::optional<at::Tensor>& pvthreshd_tensor, double pvthreshd_scalar,
     bool is_causal, bool smooth_k, bool attention_sink, bool is_nhd,
-    bool output_fp16, double softmax_scale) {
+    bool output_fp16, double softmax_scale,
+    const std::optional<at::Tensor>& lse,
+    const std::optional<at::Tensor>& key_sum) {
   TORCH_CHECK(query.is_cuda(), "gfx936/gfx938 INT8 Q must be on a HIP device");
   TORCH_CHECK(query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
               "gfx936/gfx938 INT8 expects 4D Q/K/V tensors");
@@ -690,7 +692,7 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
   TORCH_CHECK(kmean_ctas + vstats_ctas + attention_blocks <= std::numeric_limits<int>::max(),
               "DTK INT8 stage 1 grid is too large");
 
-  const int64_t sz_kmean = smooth_k ? align256(batch_kv_heads * head_dim * 4) : 0;
+  const int64_t sz_kmean = smooth_k && !key_sum ? align256(batch_kv_heads * head_dim * 4) : 0;
   const int64_t sz_sim_q = align256(int64_t{attention_blocks} * 4);
   const int64_t sz_sim_k = align256(panels * 4);
   const int64_t sz_q_int8 = align256(batch_size * query_heads * query_length * head_dim);
@@ -715,6 +717,15 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
   const bool value_is_u8 = smooth_v && (head_dim == 128
       ? (kv_length >= 2048 || (kv_length >= 512 && kv_length % kKvBlock == 0))
       : (kv_length >= 2048 || (kv_length >= 1024 && kv_length % kKvBlock == 0)));
+  TORCH_CHECK(key_sum.has_value() == (lse.has_value() && smooth_k),
+              "key_sum is required exactly when returning LSE with smooth_k");
+  if (lse) {
+    TORCH_CHECK(value_is_u8, "LSE requires the U8 attention path");
+    check_tensor(*lse, "lse", device, at::kFloat, {batch_size, query_length, query_heads});
+  }
+  if (key_sum) {
+    check_aligned_tensor(*key_sum, "key_sum", device, at::kFloat, {batch_size, kv_heads, head_dim});
+  }
   const bool fuse_pool_matmul = kv_blocks <= 64 || keep_all;
   const int64_t sz_pool_q = fuse_pool_matmul ? align256(int64_t{attention_blocks} * head_dim * 2) : 0;
   const int64_t sz_pool_k = fuse_pool_matmul ? align256(panels * head_dim * 2) : 0;
@@ -724,7 +735,9 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
 
   auto ws = at::empty({total_ws}, query.options().dtype(at::kByte));
   uint8_t* wp = ws.data_ptr<uint8_t>();
-  float* key_mean_ptr = smooth_k ? reinterpret_cast<float*>(wp) : nullptr; wp += sz_kmean;
+  float* key_mean_ptr = key_sum ? key_sum->data_ptr<float>() :
+      (smooth_k ? reinterpret_cast<float*>(wp) : nullptr);
+  wp += sz_kmean;
   float* sim_q_ptr = reinterpret_cast<float*>(wp); wp += sz_sim_q;
   float* sim_k_ptr = reinterpret_cast<float*>(wp); wp += sz_sim_k;
   int8_t* q_int8_ptr = reinterpret_cast<int8_t*>(wp); wp += sz_q_int8;
@@ -916,6 +929,7 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
       smooth_v,
       value_is_u8,
       any_fallback_ptr,
+      lse ? lse->data_ptr<float>() : nullptr,
   };
   const auto* packed_k = reinterpret_cast<const I32x2*>(k_panels_ptr);
   const auto* packed_v = reinterpret_cast<const I32x2*>(v_panels_ptr);

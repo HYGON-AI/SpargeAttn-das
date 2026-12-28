@@ -60,7 +60,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         pybind11::arg("topk_tensor"), pybind11::arg("topk_scalar"),
         pybind11::arg("pvthreshd_tensor"), pybind11::arg("pvthreshd_scalar"),
         pybind11::arg("is_causal"), pybind11::arg("smooth_k"), pybind11::arg("attention_sink"),
-        pybind11::arg("is_nhd"), pybind11::arg("output_fp16"), pybind11::arg("softmax_scale"));
+        pybind11::arg("is_nhd"), pybind11::arg("output_fp16"), pybind11::arg("softmax_scale"),
+        pybind11::arg("lse") = pybind11::none(), pybind11::arg("key_sum") = pybind11::none());
   m.def("spas_sage2_int8_bf16_meansim_gfx936",
         &spas_sage2_int8_bf16_meansim_gfx936,
         pybind11::arg("query"), pybind11::arg("key"), pybind11::arg("value"),

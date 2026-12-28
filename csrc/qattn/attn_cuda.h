@@ -77,7 +77,9 @@ std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_meansim_gfx936(
     const std::optional<at::Tensor>& topk_tensor, double topk_scalar,
     const std::optional<at::Tensor>& pvthreshd_tensor, double pvthreshd_scalar,
     bool is_causal, bool smooth_k, bool attention_sink, bool is_nhd,
-    bool output_fp16, double softmax_scale);
+    bool output_fp16, double softmax_scale,
+    const std::optional<at::Tensor>& lse = std::nullopt,
+    const std::optional<at::Tensor>& key_sum = std::nullopt);
 
 // gfx936/gfx938 端到端融合 INT8_BF16 SpargeAttn（融合 Stage 1 选块、smooth_k、Q/K 量化 + BF16 PV）。
 std::tuple<at::Tensor, at::Tensor> spas_sage2_int8_bf16_meansim_gfx936(

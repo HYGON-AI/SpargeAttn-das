@@ -103,6 +103,7 @@ struct I8AttentionParams {
   bool per_head_v_scale;     // SmoothV 时 true（value_scale 为 [B * H_kv, HeadDim]）
   bool value_is_u8;          // V24+: Smooth-V 使用 U8 (V_i8 + 128) + Rounded Schraudolph FP16 2^x
   int32_t* any_fallback = nullptr;  // 非空时由 select_bounded_tiles 标记是否存在 mode==0 回退块
+  float* centered_lse = nullptr;  // [batch, query_length, query_heads], natural log before K correction
 };
 
 #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
@@ -4117,6 +4118,7 @@ void attention_smooth_v_u8_universal(
       }
     }
   } else {
+    const float row_anc[2]{row0(anchor_max), row1(anchor_max)};
 #pragma unroll
     for (int m = 0; m < kRowTiles; ++m) {
       float denominator = row_sum[m] * (1.0f / 127.0f);
@@ -4124,6 +4126,10 @@ void attention_smooth_v_u8_universal(
       denominator += __shfl_xor(denominator, 32, 64);
       const int q_local = first_row + 16 * m;
       if (q_begin + q_local < params.query_length) {
+        // U8 exponential is scaled by 2^8, but the PV denominator includes 1/127.
+        if (params.centered_lse && group == 0)
+          params.centered_lse[(int64_t{batch} * params.query_length + q_begin + q_local) * params.query_heads + head] =
+              (row_anc[m] + log2f(denominator * (127.0f / 256.0f))) * 0.69314718056f;
         store_attention_row<kDim, true>(
             params, out + int64_t{q_local} * o_row_stride, group, acc[m], denominator, vs_head, vm_head, true);
       }
@@ -4191,6 +4197,9 @@ void combine_split_kv_u8(
       w[s] = (den[s] > 0.0f && diff > -126.0f) ? i8_exp2f_hot(diff) : 0.0f;
       total_sum = fmaf(w[s], den[s], total_sum);
     }
+    if (params.centered_lse && ch_base == 0)
+      params.centered_lse[(int64_t{batch} * params.query_length + q_begin + q_local) * params.query_heads + head] =
+          (max_a + log2f(total_sum * (127.0f / 256.0f))) * 0.69314718056f;
     const bool has_valid = (total_sum > 0.0f);
     const float inv_sum = has_valid ? (1.0f / total_sum) : 0.0f;
 
@@ -4285,6 +4294,7 @@ void attention_smooth_v_u8_pvskip(
   F32x4 acc[kRowTiles][kOutFrags]{};
   float row_sum[kRowTiles]{};
 
+  float row_max[kRowTiles]{-INFINITY, -INFINITY};
   if (block_count > 0) {
     const int8_t* q_ptr = params.query
         + int64_t{batch_head} * params.query_length * kDim
@@ -4323,8 +4333,6 @@ void attention_smooth_v_u8_pvskip(
     const bool valid_q[kRowTiles]{
         q_begin + first_row < params.query_length,
         q_begin + first_row + 16 < params.query_length};
-
-    float row_max[kRowTiles]{-INFINITY, -INFINITY};
 
     I32x4 dot_seed{kDotBiasBits, kDotBiasBits, kDotBiasBits, kDotBiasBits};
     asm volatile("" : "+v"(dot_seed));
@@ -4603,6 +4611,9 @@ void attention_smooth_v_u8_pvskip(
     denominator += __shfl_xor(denominator, 32, 64);
     const int q_local = first_row + 16 * m;
     if (q_begin + q_local < params.query_length) {
+      if (params.centered_lse && group == 0)
+        params.centered_lse[(int64_t{batch} * params.query_length + q_begin + q_local) * params.query_heads + head] =
+            (row_max[m] + log2f(denominator)) * 0.69314718056f;
       store_attention_row<kDim, true>(
           params, out + int64_t{q_local} * o_row_stride, group, acc[m], denominator, vs_head, vm_head, false);
     }
@@ -4890,6 +4901,9 @@ void attention_packed(
   for (int m = 0; m < kRowTiles; ++m) {
     const int q_local = first_row + 16 * m;
     if (q_begin + q_local < params.query_length) {
+      if (params.centered_lse && group == 0)
+        params.centered_lse[(int64_t{batch} * params.query_length + q_begin + q_local) * params.query_heads + head] =
+            (row_max[m] + log2f(row_sum[m])) * 0.69314718056f;
       store_attention_row<HeadDim, PerHeadV>(
           params, out + int64_t{q_local} * o_row_stride, group, acc[m], row_sum[m], vs_head, vm_head);
     }
