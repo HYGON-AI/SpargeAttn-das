@@ -117,18 +117,22 @@ jobs:
             torch_version: "2.11.0"
             image: 26.04-rockylinux8.6-py3.10
             gfx_archs: "gfx936 gfx938"
+            triton_version: "3.6.0"
           - dtk_version: "26.10"
             pip_index_suffix: nightly/dtk2610/+simple/
             torch_version: "2.11.0"
             image: 26.10-rockylinux8.6-py3.12
+            triton_version: "3.6.0"
           - dtk_version: "26.10"
             pip_index_suffix: nightly/dtk2610/+simple/
             torch_version: "2.13.0"
             image: 26.10-rockylinux8.6-py3.12
+            triton_version: "3.7.0"
     env:
       DTK_VERSION: ${{ matrix.dtk_version }}
       TORCH_VERSION: ${{ matrix.torch_version }}
       SPARGE_GFX_ARCHS: ${{ matrix.gfx_archs }}
+      TRITON_VERSION: ${{ matrix.triton_version }}
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
     steps:
@@ -149,12 +153,24 @@ jobs:
             echo "PIP_INDEX_URL=${PYPI_URL}/${{ matrix.pip_index_suffix }}"
             echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
           } >> "${GITHUB_ENV}"
+      - name: 安装 AICC
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget --tries=3 --timeout=120 \
+            "${RESOURCE_SERVER_URL%/}/ai_cc/Nightly/hcu_llvm_installer.sh"
+          aicc_major=2.0.0
+          if [[ "${DTK_VERSION}" == "26.04" ]]; then
+            aicc_major=1.0.0
+          fi
+          bash hcu_llvm_installer.sh --major "${aicc_major}" --dtk-dir /opt/dtk
 
       - name: 安装测试依赖
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --no-cache-dir "torch==${TORCH_VERSION}" triton
+          python -m pip install --no-cache-dir "torch==${TORCH_VERSION}"
+          python -m pip install --no-cache-dir --no-deps "triton==${TRITON_VERSION}"
           python -m pip install --no-cache-dir \
             --index-url "${PYPI_URL%/}/open/pypi/+simple/" \
             --trusted-host "${PYPI_URL#*://}" \
