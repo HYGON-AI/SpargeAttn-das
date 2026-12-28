@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
+# Keep this entrypoint explicit for CI verification runs.
 
 """测试公开接口 spas_sage2_attn_meansim_topk_cuda 在 8k~128k 序列上的正确性与性能。
 
