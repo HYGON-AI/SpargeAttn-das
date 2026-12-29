@@ -3232,12 +3232,14 @@ void attention_smooth_v_ragged(
 
 // 4.6 通用 U8-255 极速路径：Lazy-Anchor Online Softmax + 每对精确 FMA 去偏 + 无偏舍入 Schraudolph FP16 2^x。
 // 支持任意激活分布、任意分值幅值（含 score > 88）、任意长度/尾块、奇偶有效块数、Dense/Sparse、因果掩码及 Split-KV。
-template<int HeadDim, bool IsCausal, bool DenseLut, bool SplitKv = false>
+template<int HeadDim, bool IsCausal, bool DenseLut, bool SplitKv = false, int KvChunkStage = 0>
 __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_num_vgpr(192)))
 void attention_smooth_v_u8_universal(
     I8AttentionParams params, const I32x2* packed_key, const I32x2* packed_value,
     const float* packed_vscale, const unsigned char* use_bounded,
-    float* partial_acc = nullptr, float* partial_meta = nullptr) {
+    float* partial_acc = nullptr, float* partial_meta = nullptr,
+    const int32_t* chunk_entry = nullptr, const int32_t* chunk_prev = nullptr,
+    int chunk_id = 0, int num_chunks = 0, int head_start = 0) {
 #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
   static_assert(HeadDim == 64 || HeadDim == 128);
   constexpr int kDim = HeadDim;
@@ -3261,7 +3263,10 @@ void attention_smooth_v_u8_universal(
 
   const int raw_block = static_cast<int>(blockIdx.x);
   int query_block, batch_head;
-  if constexpr (IsCausal && !SplitKv) {
+  if constexpr (KvChunkStage != 0) {
+    query_block = raw_block % params.query_blocks;
+    batch_head = head_start + raw_block / params.query_blocks;
+  } else if constexpr (IsCausal && !SplitKv) {
     const int heads = params.batch_size * params.query_heads;
     const int width = min(params.query_blocks, params.query_blocks <= 128 ? 16 : 32);
     const int tile = raw_block / (heads * width);
@@ -3274,6 +3279,7 @@ void attention_smooth_v_u8_universal(
     batch_head = raw_block / params.query_blocks;
   }
   const int packed_block = batch_head * params.query_blocks + query_block;
+  const int cta_local = raw_block;
   if (use_bounded[packed_block] != 1) return;
 
   const int head = batch_head % params.query_heads;
@@ -3300,7 +3306,57 @@ void attention_smooth_v_u8_universal(
   int s_begin = 0;
   int s_end = block_count;
   int start_prev_blk = 0;
-  if constexpr (SplitKv) {
+  if constexpr (KvChunkStage != 0) {
+    const int64_t ce_base = int64_t{packed_block} * (num_chunks + 1);
+    s_begin = chunk_entry[ce_base + chunk_id];
+    s_end = chunk_entry[ce_base + chunk_id + 1];
+    if (s_begin >= s_end) {
+      if constexpr (KvChunkStage == 1) {
+        if (group == 0) {
+          auto* meta_ptr = reinterpret_cast<float2*>(partial_meta);
+#pragma unroll
+          for (int m = 0; m < kRowTiles; ++m) {
+            const int64_t meta_idx = ((int64_t{cta_local} * kWaves + wave) * kRowTiles + m) * 16 + row;
+            meta_ptr[meta_idx] = make_float2(-1.0e35f, 0.0f);
+          }
+        }
+      } else if constexpr (KvChunkStage == 3) {
+        const auto* meta_ptr = reinterpret_cast<const float2*>(partial_meta);
+        const auto* pacc_ptr = reinterpret_cast<const F32x4*>(partial_acc);
+        const int64_t o_row_stride = params.is_nhd ? int64_t{params.query_heads} * kDim : int64_t{kDim};
+        uint16_t* out = params.output
+            + (params.is_nhd
+                ? (int64_t{batch} * params.query_length * params.query_heads + head) * kDim
+                : int64_t{batch_head} * params.query_length * kDim)
+            + int64_t{q_begin} * o_row_stride;
+        const float* vs_head = packed_vscale + int64_t{kv_batch_head} * kDim;
+        const float* vm_head = params.value_mean + int64_t{kv_batch_head} * kDim;
+#pragma unroll
+        for (int m = 0; m < kRowTiles; ++m) {
+          const int64_t meta_idx = ((int64_t{cta_local} * kWaves + wave) * kRowTiles + m) * 16 + row;
+          const float2 prev = meta_ptr[meta_idx];
+          F32x4 row_acc[kOutFrags]{};
+          if (prev.y > 0.0f) {
+#pragma unroll
+            for (int d = 0; d < kOutFrags; ++d) {
+              const int64_t acc_slot = (((int64_t{cta_local} * kWaves + wave) * kRowTiles + m) * kOutFrags + d) * 64 + lane;
+              row_acc[d] = pacc_ptr[acc_slot];
+            }
+          }
+          const int q_local = first_row + 16 * m;
+          if (q_begin + q_local < params.query_length) {
+            if (params.centered_lse && group == 0)
+              params.centered_lse[(int64_t{batch} * params.query_length + q_begin + q_local) * params.query_heads + head] =
+                  (prev.x + log2f(prev.y * (127.0f / 256.0f))) * 0.69314718056f;
+            store_attention_row<kDim, true>(
+                params, out + int64_t{q_local} * o_row_stride, group, row_acc, prev.y, vs_head, vm_head, true);
+          }
+        }
+      }
+      return;
+    }
+    start_prev_blk = (s_begin > 0) ? chunk_prev[int64_t{packed_block} * num_chunks + chunk_id] : 0;
+  } else if constexpr (SplitKv) {
     const int split_id = static_cast<int>(blockIdx.y);
     const int num_splits = static_cast<int>(gridDim.y);
     const int chunk = max(2, ((block_count + num_splits - 1) / num_splits + 1) & ~1);
@@ -3977,12 +4033,13 @@ void attention_smooth_v_u8_universal(
     }
   };
 
+  const bool lut_aligned8 = (((lut_saddr + static_cast<uint64_t>(s_begin) * 4u) & 7ULL) == 0ULL);
   auto load_pair_deltas_async = [&](int entry) -> I32x2 {
     if constexpr (DenseLut) {
       return I32x2{entry, 1};
     } else {
       const uint32_t off = static_cast<uint32_t>(entry) * 4u;
-      if ((lut_saddr & 7ULL) == 0ULL) {
+      if (lut_aligned8) {
         I32x2 delta;
         asm volatile("s_load_dwordx2 %0, %1, %2" : "=s"(delta) : "s"(lut_saddr), "s"(off));
         return delta;
@@ -4011,7 +4068,7 @@ void attention_smooth_v_u8_universal(
     const int max_diag_blks = max(0, max_blocks_lim - full_blocks_lim);
     full_limit_entry = max(0, block_count - max_diag_blks);
   }
-  const int paired_count = SplitKv
+  const int paired_count = (SplitKv || KvChunkStage != 0)
       ? (max(0, min(s_end, full_limit_entry) - s_begin) & ~1)
       : (full_limit_entry & ~1);
   if (paired_count > 0) {
@@ -4022,7 +4079,7 @@ void attention_smooth_v_u8_universal(
     prefetch_pair(left, right);
 #pragma unroll 1
     for (int e = 2; e <= paired_count; e += 2) {
-      I32x2 delta = load_pair_deltas_async(e < paired_count ? (s_begin + e) : 0);
+      I32x2 delta = load_pair_deltas_async(e < paired_count ? (s_begin + e) : s_begin);
       I32x4 dot0[4][2], dot1[4][2];
       int max_i0[2], max_i1[2];
       wait_for_key();
@@ -4094,7 +4151,87 @@ void attention_smooth_v_u8_universal(
     }
   }
 
-  if constexpr (SplitKv) {
+  if constexpr (KvChunkStage != 0) {
+    const float row_anc[2]{row0(anchor_max), row1(anchor_max)};
+    auto* meta_ptr = reinterpret_cast<float2*>(partial_meta);
+    auto* pacc_ptr = reinterpret_cast<F32x4*>(partial_acc);
+#pragma unroll
+    for (int m = 0; m < kRowTiles; ++m) {
+      float cur_den = row_sum[m] * (1.0f / 127.0f);
+      cur_den += __shfl_xor(cur_den, 16, 64);
+      cur_den += __shfl_xor(cur_den, 32, 64);
+      const float cur_anc = row_anc[m];
+      const int64_t meta_idx = ((int64_t{cta_local} * kWaves + wave) * kRowTiles + m) * 16 + row;
+      if constexpr (KvChunkStage == 1) {
+#pragma unroll
+        for (int d = 0; d < kOutFrags; ++d) {
+          const int64_t acc_slot = (((int64_t{cta_local} * kWaves + wave) * kRowTiles + m) * kOutFrags + d) * 64 + lane;
+          pacc_ptr[acc_slot] = acc[m][d];
+        }
+        if (group == 0) meta_ptr[meta_idx] = make_float2(cur_anc, cur_den);
+      } else {
+        const float2 prev = meta_ptr[meta_idx];
+        const bool prev_valid = (prev.y > 0.0f);
+        const bool cur_valid = (cur_den > 0.0f);
+        float new_anc = cur_anc;
+        float new_den = cur_den;
+        if (prev_valid && !cur_valid) {
+          if constexpr (KvChunkStage == 2) {
+            continue;
+          }
+          new_anc = prev.x;
+          new_den = prev.y;
+#pragma unroll
+          for (int d = 0; d < kOutFrags; ++d) {
+            const int64_t acc_slot = (((int64_t{cta_local} * kWaves + wave) * kRowTiles + m) * kOutFrags + d) * 64 + lane;
+            acc[m][d] = pacc_ptr[acc_slot];
+          }
+        } else if (prev_valid && cur_valid) {
+          new_anc = fmaxf(prev.x, cur_anc);
+          const float wp = (prev.x - new_anc > -126.0f) ? i8_exp2f_hot(prev.x - new_anc) : 0.0f;
+          const float wc = (cur_anc - new_anc > -126.0f) ? i8_exp2f_hot(cur_anc - new_anc) : 0.0f;
+          new_den = fmaf(wp, prev.y, wc * cur_den);
+          if (wp != 0.0f) {
+            const F32x2 wp2{wp, wp};
+            const F32x2 wc2{wc, wc};
+#pragma unroll
+            for (int d = 0; d < kOutFrags; ++d) {
+              const int64_t acc_slot = (((int64_t{cta_local} * kWaves + wave) * kRowTiles + m) * kOutFrags + d) * 64 + lane;
+              const F32x4 p = pacc_ptr[acc_slot];
+              const F32x2 lo = i8_vec_pk_fma(F32x2{p[0], p[1]}, wp2, i8_pk_mul(F32x2{acc[m][d][0], acc[m][d][1]}, wc2));
+              const F32x2 hi = i8_vec_pk_fma(F32x2{p[2], p[3]}, wp2, i8_pk_mul(F32x2{acc[m][d][2], acc[m][d][3]}, wc2));
+              acc[m][d] = F32x4{lo[0], lo[1], hi[0], hi[1]};
+            }
+          } else {
+            const F32x2 wc2{wc, wc};
+#pragma unroll
+            for (int d = 0; d < kOutFrags; ++d) {
+              const F32x2 lo = i8_pk_mul(F32x2{acc[m][d][0], acc[m][d][1]}, wc2);
+              const F32x2 hi = i8_pk_mul(F32x2{acc[m][d][2], acc[m][d][3]}, wc2);
+              acc[m][d] = F32x4{lo[0], lo[1], hi[0], hi[1]};
+            }
+          }
+        }
+        if constexpr (KvChunkStage == 2) {
+#pragma unroll
+          for (int d = 0; d < kOutFrags; ++d) {
+            const int64_t acc_slot = (((int64_t{cta_local} * kWaves + wave) * kRowTiles + m) * kOutFrags + d) * 64 + lane;
+            pacc_ptr[acc_slot] = acc[m][d];
+          }
+          if (group == 0) meta_ptr[meta_idx] = make_float2(new_anc, new_den);
+        } else {
+          const int q_local = first_row + 16 * m;
+          if (q_begin + q_local < params.query_length) {
+            if (params.centered_lse && group == 0)
+              params.centered_lse[(int64_t{batch} * params.query_length + q_begin + q_local) * params.query_heads + head] =
+                  (new_anc + log2f(new_den * (127.0f / 256.0f))) * 0.69314718056f;
+            store_attention_row<kDim, true>(
+                params, out + int64_t{q_local} * o_row_stride, group, acc[m], new_den, vs_head, vm_head, true);
+          }
+        }
+      }
+    }
+  } else if constexpr (SplitKv) {
     const int split_id = static_cast<int>(blockIdx.y);
     const int num_splits = static_cast<int>(gridDim.y);
     const int64_t row_base = (int64_t{packed_block} * num_splits + split_id) * kQueryBlock;

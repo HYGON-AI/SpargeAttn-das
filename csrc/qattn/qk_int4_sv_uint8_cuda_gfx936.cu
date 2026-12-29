@@ -972,7 +972,9 @@ void dispatch_sparge_select_lut_gfx936(
     int query_heads, int kv_heads, int query_blocks, int kv_blocks,
     int query_length, int kv_length, int head_dim,
     float inv_sqrt_d, bool is_causal, bool attention_sink,
-    int attention_blocks, hipStream_t stream) {
+    int attention_blocks, hipStream_t stream,
+    int32_t* chunk_entry, int32_t* chunk_prev,
+    int kv_chunk_blocks, int num_kv_chunks) {
   namespace int4 = spargeattn::gfx936::int4_attention;
   const int4::SelectLutParams sel_params{
       scores_bf16, pool_q, pool_k, sim_q, sim_k,
@@ -981,6 +983,7 @@ void dispatch_sparge_select_lut_gfx936(
       query_heads, kv_heads, query_blocks, kv_blocks, query_length, kv_length, head_dim,
       simthreshd1_scalar, cdfthreshd_scalar, topk_scalar,
       inv_sqrt_d, use_cdf, is_causal, attention_sink,
+      false, chunk_entry, chunk_prev, kv_chunk_blocks, num_kv_chunks,
   };
   int4::dispatch_fused_select_lut(sel_params, attention_blocks, stream);
 }
